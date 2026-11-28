@@ -16,7 +16,6 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -41,11 +40,17 @@ class MainActivity : Activity() {
     private lateinit var browserQuality: RadioGroup
     private lateinit var dlnaQuality: RadioGroup
     private lateinit var tvGroup: RadioGroup
-    private lateinit var altMime: CheckBox
+    private lateinit var dlnaFpsGroup: RadioGroup
+    private lateinit var browserFpsGroup: RadioGroup
+    private lateinit var mimeGroup: RadioGroup
+    private lateinit var logView: TextView
 
     private var dlnaMode = true
     private var browserSide = 960
     private var dlnaRes = 720
+    private var dlnaFps = 30
+    private var browserFps = 15
+    private var mimeIdx = 0
     private val renderers = ArrayList<Renderer>()
 
     private val refresh = object : Runnable {
@@ -151,10 +156,31 @@ class MainActivity : Activity() {
             if (rb != null) dlnaRes = rb.tag as Int
         }
         dlnaBox.addView(dlnaQuality, lp(4))
-        altMime = CheckBox(this)
-        altMime.text = "Alternatív típus (ha a tévé nem indítja a képet)"
-        altMime.setTextColor(Color.WHITE)
-        dlnaBox.addView(altMime, lp(12))
+        dlnaBox.addView(label("Képkockaszám (fps)", 16f, "#FFFFFF"), lp(20))
+        dlnaFpsGroup = RadioGroup(this)
+        addRadio(dlnaFpsGroup, "15 fps", 15, false)
+        addRadio(dlnaFpsGroup, "24 fps", 24, false)
+        addRadio(dlnaFpsGroup, "30 fps (ajánlott)", 30, true)
+        addRadio(dlnaFpsGroup, "60 fps", 60, false)
+        dlnaFpsGroup.setOnCheckedChangeListener { g, id ->
+            val rb = g.findViewById<RadioButton>(id)
+            if (rb != null) dlnaFps = rb.tag as Int
+        }
+        dlnaBox.addView(dlnaFpsGroup, lp(4))
+        dlnaBox.addView(label("Adatfolyam típusa (ha a tévé nem indítja a képet, próbáld sorban)", 16f, "#FFFFFF"), lp(20))
+        mimeGroup = RadioGroup(this)
+        addRadio(mimeGroup, "1. Alap (video/mpeg)", 0, true)
+        addRadio(mimeGroup, "2. Alternatív (mpeg-tts)", 1, false)
+        addRadio(mimeGroup, "3. Alternatív (mp2t)", 2, false)
+        mimeGroup.setOnCheckedChangeListener { g, id ->
+            val rb = g.findViewById<RadioButton>(id)
+            if (rb != null) mimeIdx = rb.tag as Int
+        }
+        dlnaBox.addView(mimeGroup, lp(4))
+        logView = label("", 12f, "#888888")
+        logView.typeface = Typeface.MONOSPACE
+        logView.setTextIsSelectable(true)
+        dlnaBox.addView(logView, lp(20))
         root.addView(dlnaBox, lp(0))
 
         // böngészős rész
@@ -170,12 +196,29 @@ class MainActivity : Activity() {
         addRadio(browserQuality, "Villám – leggyorsabb, durvább kép", 640, false)
         addRadio(browserQuality, "Gyors (ajánlott)", 960, true)
         addRadio(browserQuality, "Kiegyensúlyozott", 1280, false)
-        addRadio(browserQuality, "Éles – nagyobb terhelés", 1600, false)
+        addRadio(browserQuality, "Éles", 1600, false)
+        addRadio(browserQuality, "Full HD – 1920", 1920, false)
         browserQuality.setOnCheckedChangeListener { g, id ->
             val rb = g.findViewById<RadioButton>(id)
             if (rb != null) browserSide = rb.tag as Int
         }
         browserBox.addView(browserQuality, lp(4))
+        browserBox.addView(label("Képkockaszám (fps)", 16f, "#FFFFFF"), lp(20))
+        browserFpsGroup = RadioGroup(this)
+        addRadio(browserFpsGroup, "5 fps", 5, false)
+        addRadio(browserFpsGroup, "10 fps", 10, false)
+        addRadio(browserFpsGroup, "15 fps", 15, true)
+        addRadio(browserFpsGroup, "20 fps", 20, false)
+        addRadio(browserFpsGroup, "30 fps", 30, false)
+        browserFpsGroup.setOnCheckedChangeListener { g, id ->
+            val rb = g.findViewById<RadioButton>(id)
+            if (rb != null) browserFps = rb.tag as Int
+        }
+        browserBox.addView(browserFpsGroup, lp(4))
+        browserBox.addView(
+            label("Ha a tévé nem bírja, a kép lassabban frissül, de nem csúszik: mindig a legfrissebb képkockát kapja.", 13f, "#999999"),
+            lp(8)
+        )
         root.addView(browserBox, lp(0))
 
         button = Button(this)
@@ -241,7 +284,10 @@ class MainActivity : Activity() {
         for (i in 0 until dlnaQuality.childCount) dlnaQuality.getChildAt(i).isEnabled = !running
         for (i in 0 until browserQuality.childCount) browserQuality.getChildAt(i).isEnabled = !running
         for (i in 0 until tvGroup.childCount) tvGroup.getChildAt(i).isEnabled = !running
-        altMime.isEnabled = !running
+        for (i in 0 until dlnaFpsGroup.childCount) dlnaFpsGroup.getChildAt(i).isEnabled = !running
+        for (i in 0 until browserFpsGroup.childCount) browserFpsGroup.getChildAt(i).isEnabled = !running
+        for (i in 0 until mimeGroup.childCount) mimeGroup.getChildAt(i).isEnabled = !running
+        logView.text = DlnaCastService.logText
 
         dlnaBox.visibility = if (dlnaMode) View.VISIBLE else View.GONE
         browserBox.visibility = if (dlnaMode) View.GONE else View.VISIBLE
@@ -316,13 +362,15 @@ class MainActivity : Activity() {
                     .putExtra(DlnaCastService.EXTRA_CTRL, r.controlUrl)
                     .putExtra(DlnaCastService.EXTRA_TYPE, r.serviceType)
                     .putExtra(DlnaCastService.EXTRA_NAME, r.name)
-                    .putExtra(DlnaCastService.EXTRA_MIME, if (altMime.isChecked) 1 else 0)
+                    .putExtra(DlnaCastService.EXTRA_MIME, mimeIdx)
+                    .putExtra(DlnaCastService.EXTRA_FPS, dlnaFps)
             } else {
                 i = Intent(this, ScreenCastService::class.java)
                     .setAction(ScreenCastService.ACTION_START)
                     .putExtra(ScreenCastService.EXTRA_CODE, resultCode)
                     .putExtra(ScreenCastService.EXTRA_DATA, data)
                     .putExtra(ScreenCastService.EXTRA_SIDE, browserSide)
+                    .putExtra(ScreenCastService.EXTRA_FPS, browserFps)
             }
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
         } else {

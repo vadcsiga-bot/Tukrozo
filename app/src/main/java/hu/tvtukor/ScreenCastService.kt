@@ -38,6 +38,7 @@ class ScreenCastService : Service() {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         const val EXTRA_SIDE = "side"
+        const val EXTRA_FPS = "fps"
         const val PORT = 8080
         private const val CHANNEL_ID = "cast"
         private const val NOTIF_ID = 1
@@ -57,7 +58,7 @@ class ScreenCastService : Service() {
 
     private var maxSide = 960
     private var jpegQuality = 50
-    private var minInterval = 50L
+    private var minInterval = 66L
     private var outW = 960   // a tévének küldött fix 16:9 kép mérete
     private var outH = 540
     private var width = 0    // a telefon képének mérete ezen belül
@@ -93,6 +94,7 @@ class ScreenCastService : Service() {
                 if (started) return START_NOT_STICKY
                 val code = intent.getIntExtra(EXTRA_CODE, Activity.RESULT_CANCELED)
                 val side = intent.getIntExtra(EXTRA_SIDE, 960)
+                val fps = intent.getIntExtra(EXTRA_FPS, 15)
                 val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
                     intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
                 } else {
@@ -101,22 +103,24 @@ class ScreenCastService : Service() {
                 if (data == null || code != Activity.RESULT_OK) {
                     stopCasting()
                 } else {
-                    startCasting(code, data, side)
+                    startCasting(code, data, side, fps)
                 }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startCasting(code: Int, data: Intent, side: Int) {
+    private fun startCasting(code: Int, data: Intent, side: Int, fps: Int) {
         started = true
         maxSide = side
-        when {
-            side <= 640 -> { jpegQuality = 45; minInterval = 50L }
-            side <= 960 -> { jpegQuality = 50; minInterval = 50L }
-            side <= 1280 -> { jpegQuality = 60; minInterval = 66L }
-            else -> { jpegQuality = 70; minInterval = 66L }
+        jpegQuality = when {
+            side <= 640 -> 45
+            side <= 960 -> 50
+            side <= 1280 -> 60
+            side <= 1600 -> 70
+            else -> 75
         }
+        minInterval = 1000L / maxOf(1, minOf(fps, 60))
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val proj = mpm.getMediaProjection(code, data)
@@ -227,12 +231,15 @@ class ScreenCastService : Service() {
         val bmp = bitmap ?: return
         lastEncode = SystemClock.elapsedRealtime()
         try {
-            var cb = canvasBitmap
-            if (cb == null || cb.width != outW || cb.height != outH) {
-                cb?.recycle()
+            val existing = canvasBitmap
+            val cb: Bitmap
+            if (existing == null || existing.width != outW || existing.height != outH) {
+                existing?.recycle()
                 cb = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
                 canvasBitmap = cb
                 drawCanvas = Canvas(cb)
+            } else {
+                cb = existing
             }
             val c = drawCanvas ?: return
             c.drawColor(Color.BLACK)

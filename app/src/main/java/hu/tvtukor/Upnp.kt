@@ -134,7 +134,7 @@ object Upnp {
     }
 
     /** null = siker, különben a hiba szövege. */
-    private fun soap(r: Renderer, action: String, args: String): String? {
+    private fun soap(r: Renderer, action: String, args: String, readTimeoutMs: Int): String? {
         val body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
             "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" " +
             "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>" +
@@ -143,7 +143,7 @@ object Upnp {
         try {
             c.requestMethod = "POST"
             c.connectTimeout = 3000
-            c.readTimeout = 6000
+            c.readTimeout = readTimeoutMs
             c.doOutput = true
             c.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
             c.setRequestProperty("SOAPACTION", "\"${r.serviceType}#$action\"")
@@ -174,10 +174,12 @@ object Upnp {
             escapeXml(streamUrl) + "</res></item></DIDL-Lite>"
         val args = "<InstanceID>0</InstanceID><CurrentURI>${escapeXml(streamUrl)}</CurrentURI>" +
             "<CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>"
-        return soap(r, "SetAVTransportURI", args)
+        return soap(r, "SetAVTransportURI", args, 25000)
     }
 
-    fun play(r: Renderer): String? = soap(r, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+    fun play(r: Renderer): String? = soap(r, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>", 25000)
 
-    fun stop(r: Renderer): String? = soap(r, "Stop", "<InstanceID>0</InstanceID>")
+    fun stop(r: Renderer): String? = soap(r, "Stop", "<InstanceID>0</InstanceID>", 3000)
+
+    fun isTimeout(err: String): Boolean = err.contains("timed out", ignoreCase = true) || err.contains("timeout", ignoreCase = true)
 }

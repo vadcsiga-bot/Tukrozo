@@ -10,17 +10,19 @@ import java.io.ByteArrayOutputStream
 class TsMuxer(
     private val hasAudio: Boolean,
     private val baseUs: Long,
+    private val clockUs: () -> Long = { System.nanoTime() / 1000 },
     private val sink: (ByteArray, Boolean) -> Unit
 ) {
     private companion object {
         const val PMT_PID = 0x1000
         const val VIDEO_PID = 0x100
         const val AUDIO_PID = 0x101
-        const val DELAY_90K = 18000L // 0,2 mp dekódolási tartalék
+        const val DELAY_90K = 45000L // 0,5 mp dekódolási tartalék
         val AUD = byteArrayOf(0, 0, 0, 1, 0x09, 0xF0.toByte())
     }
 
     private val cc = IntArray(0x2000)
+    private var lastPcr = 0L
 
     private fun nextCc(pid: Int): Int {
         val v = cc[pid]
@@ -31,6 +33,31 @@ class TsMuxer(
     private fun toTicks(us: Long): Long {
         val rel = if (us > baseUs) us - baseUs else 0L
         return (rel * 9 / 100) and 0x1FFFFFFFFL
+    }
+
+    /** A PCR a tényleges idő (monoton), a PTS/DTS pedig a képkocka ideje + tartalék. */
+    private fun nextPcr(): Long {
+        val p = toTicks(clockUs())
+        if (p > lastPcr) lastPcr = p
+        return lastPcr
+    }
+
+    /** Csak PCR-t tartalmazó csomag (hang közben is folyamatos időjel). */
+    private fun pcrOnlyPacket(pcr: Long): ByteArray {
+        val pkt = ByteArray(188) { 0xFF.toByte() }
+        pkt[0] = 0x47
+        pkt[1] = ((VIDEO_PID shr 8) and 0x1F).toByte()
+        pkt[2] = (VIDEO_PID and 0xFF).toByte()
+        pkt[3] = (0x20 or ((cc[VIDEO_PID] + 15) and 0xF)).toByte()
+        pkt[4] = 183.toByte()
+        pkt[5] = 0x10
+        pkt[6] = (pcr shr 25).toByte()
+        pkt[7] = (pcr shr 17).toByte()
+        pkt[8] = (pcr shr 9).toByte()
+        pkt[9] = (pcr shr 1).toByte()
+        pkt[10] = ((((pcr and 1L).toInt()) shl 7) or 0x7E).toByte()
+        pkt[11] = 0
+        return pkt
     }
 
     private fun crc32(data: ByteArray): Int {
@@ -100,7 +127,7 @@ class TsMuxer(
         val len = if (bounded) 8 + payload.size else 0
         h[4] = (len shr 8).toByte()
         h[5] = (len and 0xFF).toByte()
-        h[6] = 0x80.toByte()
+        h[6] = 0x84.toByte()
         h[7] = 0x80.toByte()
         h[8] = 5
         h[9] = (0x21 or ((pts shr 29).toInt() and 0x0E)).toByte()
@@ -186,8 +213,8 @@ class TsMuxer(
 
     @Synchronized
     fun writeVideo(frame: ByteArray, ptsUs: Long, key: Boolean, config: ByteArray?) {
-        val pcr = toTicks(ptsUs)
-        val pts = (pcr + DELAY_90K) and 0x1FFFFFFFFL
+        val pts = (toTicks(ptsUs) + DELAY_90K) and 0x1FFFFFFFFL
+        val pcr = nextPcr()
         val payload = ByteArrayOutputStream(frame.size + 128)
         payload.write(AUD)
         if (key && config != null && firstNalType(frame) != 7) payload.write(config)
@@ -208,7 +235,7 @@ class TsMuxer(
         val adts = ByteArray(frameLen)
         adts[0] = 0xFF.toByte()
         adts[1] = 0xF1.toByte()
-        adts[2] = 0x50.toByte() // AAC-LC, 44100 Hz
+        adts[2] = 0x4C.toByte() // AAC-LC, 48000 Hz
         adts[3] = (0x80 or ((frameLen shr 11) and 0x03)).toByte() // 2 csatorna
         adts[4] = ((frameLen shr 3) and 0xFF).toByte()
         adts[5] = (((frameLen and 7) shl 5) or 0x1F).toByte()
@@ -216,7 +243,8 @@ class TsMuxer(
         System.arraycopy(aac, 0, adts, 7, aac.size)
         val pts = (toTicks(ptsUs) + DELAY_90K) and 0x1FFFFFFFFL
         val pes = pesPacket(0xC0, pts, adts, true)
-        val out = ByteArrayOutputStream(pes.size + 256)
+        val out = ByteArrayOutputStream(pes.size + 512)
+        out.write(pcrOnlyPacket(nextPcr()))
         packetize(out, AUDIO_PID, pes, null, false)
         sink(out.toByteArray(), false)
     }

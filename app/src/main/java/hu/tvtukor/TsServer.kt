@@ -65,7 +65,8 @@ class TsBroadcaster {
 class TsServer(
     private val port: Int,
     private val broadcaster: TsBroadcaster,
-    private val mime: String
+    private val mime: String,
+    private val log: (String) -> Unit = { }
 ) {
     private val pool = Executors.newCachedThreadPool()
     private val sockets = HashSet<Socket>()
@@ -112,10 +113,15 @@ class TsServer(
             s.soTimeout = 10000
             val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.ISO_8859_1))
             val requestLine = reader.readLine() ?: return
+            var userAgent = ""
+            var range = ""
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
+                if (line.startsWith("User-Agent:", ignoreCase = true)) userAgent = line.substring(11).trim()
+                if (line.startsWith("Range:", ignoreCase = true)) range = line.substring(6).trim()
             }
+            log("TV kérés: $requestLine | UA=${userAgent.take(40)} | Range=$range")
             s.soTimeout = 0
             val parts = requestLine.split(" ")
             val method = parts.getOrNull(0) ?: "GET"
@@ -144,14 +150,18 @@ class TsServer(
             if (method.equals("HEAD", ignoreCase = true)) return
 
             val client = broadcaster.add()
+            val startMs = System.currentTimeMillis()
+            var sent = 0L
             try {
                 while (running) {
                     val chunk = client.queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
                     client.queuedBytes.addAndGet(-chunk.size)
                     out.write(chunk)
+                    sent += chunk.size
                 }
             } finally {
                 broadcaster.remove(client)
+                log("Kapcsolat lezárva: ${sent / 1024} kB, ${(System.currentTimeMillis() - startMs) / 1000} mp")
             }
         } catch (e: Exception) {
             // a tévé lecsatlakozott
