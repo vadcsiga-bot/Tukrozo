@@ -11,7 +11,10 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -24,7 +27,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.DisplayMetrics
-import android.view.WindowManager
+import android.view.Display
 import java.io.ByteArrayOutputStream
 
 class ScreenCastService : Service() {
@@ -38,7 +41,6 @@ class ScreenCastService : Service() {
         const val PORT = 8080
         private const val CHANNEL_ID = "cast"
         private const val NOTIF_ID = 1
-        private const val MIN_INTERVAL_MS = 66L // kb. 15 kép/mp
 
         @Volatile
         var running = false
@@ -53,19 +55,32 @@ class ScreenCastService : Service() {
     private var handler: Handler? = null
     private val frames = FrameBuffer()
 
-    private var maxSide = 1280
-    private var jpegQuality = 60
-    private var width = 0
+    private var maxSide = 960
+    private var jpegQuality = 50
+    private var minInterval = 50L
+    private var outW = 960   // a tévének küldött fix 16:9 kép mérete
+    private var outH = 540
+    private var width = 0    // a telefon képének mérete ezen belül
     private var height = 0
     private var dpi = 320
     private var stopping = false
     private var started = false
 
     private var bitmap: Bitmap? = null
+    private var canvasBitmap: Bitmap? = null
+    private var drawCanvas: Canvas? = null
     private var frameWidth = 0
     private var frameHeight = 0
     private var lastEncode = 0L
     private var encodeScheduled = false
+
+    private val sizeCheck = object : Runnable {
+        override fun run() {
+            if (stopping) return
+            resizeCapture()
+            handler?.postDelayed(this, 1000)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -77,7 +92,7 @@ class ScreenCastService : Service() {
                 showForeground()
                 if (started) return START_NOT_STICKY
                 val code = intent.getIntExtra(EXTRA_CODE, Activity.RESULT_CANCELED)
-                val side = intent.getIntExtra(EXTRA_SIDE, 1280)
+                val side = intent.getIntExtra(EXTRA_SIDE, 960)
                 val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
                     intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
                 } else {
@@ -96,7 +111,12 @@ class ScreenCastService : Service() {
     private fun startCasting(code: Int, data: Intent, side: Int) {
         started = true
         maxSide = side
-        jpegQuality = if (side <= 960) 55 else if (side <= 1280) 60 else 70
+        when {
+            side <= 640 -> { jpegQuality = 45; minInterval = 50L }
+            side <= 960 -> { jpegQuality = 50; minInterval = 50L }
+            side <= 1280 -> { jpegQuality = 60; minInterval = 66L }
+            else -> { jpegQuality = 70; minInterval = 66L }
+        }
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val proj = mpm.getMediaProjection(code, data)
@@ -133,28 +153,30 @@ class ScreenCastService : Service() {
             srv.start()
             server = srv
             running = true
+            h.postDelayed(sizeCheck, 1000)
         } catch (e: Exception) {
             stopCasting()
         }
     }
 
+    /**
+     * A tévének mindig ugyanakkora (16:9) képet küldünk, a telefon képe ebben középre kerül.
+     * Így forgatáskor sem változik a képméret, és a tévén sem csúszik ki a kép.
+     */
     @Suppress("DEPRECATION")
     private fun computeSize() {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val sw: Int
-        val sh: Int
-        if (Build.VERSION.SDK_INT >= 30) {
-            val b = wm.maximumWindowMetrics.bounds
-            sw = b.width()
-            sh = b.height()
-        } else {
-            val m = DisplayMetrics()
-            wm.defaultDisplay.getRealMetrics(m)
-            sw = m.widthPixels
-            sh = m.heightPixels
-        }
-        dpi = resources.displayMetrics.densityDpi
-        val scale = minOf(1.0, maxSide.toDouble() / maxOf(sw, sh).toDouble())
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
+        val m = DisplayMetrics()
+        display.getRealMetrics(m)
+        val sw = maxOf(1, m.widthPixels)
+        val sh = maxOf(1, m.heightPixels)
+        dpi = if (m.densityDpi > 0) m.densityDpi else 320
+
+        outW = maxOf(320, (maxSide / 16) * 16)
+        outH = ((outW * 9 / 16) / 2) * 2
+
+        val scale = minOf(outW.toDouble() / sw, outH.toDouble() / sh)
         width = maxOf(16, ((sw * scale).toInt() / 16) * 16)
         height = maxOf(16, ((sh * scale).toInt() / 2) * 2)
     }
@@ -193,7 +215,7 @@ class ScreenCastService : Service() {
 
     private fun scheduleEncode() {
         if (encodeScheduled) return
-        val wait = maxOf(0L, MIN_INTERVAL_MS - (SystemClock.elapsedRealtime() - lastEncode))
+        val wait = maxOf(0L, minInterval - (SystemClock.elapsedRealtime() - lastEncode))
         encodeScheduled = true
         handler?.postDelayed({
             encodeScheduled = false
@@ -205,14 +227,25 @@ class ScreenCastService : Service() {
         val bmp = bitmap ?: return
         lastEncode = SystemClock.elapsedRealtime()
         try {
-            val out = ByteArrayOutputStream(96 * 1024)
-            if (frameWidth in 1 until bmp.width) {
-                val cropped = Bitmap.createBitmap(bmp, 0, 0, frameWidth, frameHeight)
-                cropped.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
-                cropped.recycle()
-            } else {
-                bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+            var cb = canvasBitmap
+            if (cb == null || cb.width != outW || cb.height != outH) {
+                cb?.recycle()
+                cb = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                canvasBitmap = cb
+                drawCanvas = Canvas(cb)
             }
+            val c = drawCanvas ?: return
+            c.drawColor(Color.BLACK)
+            val dx = (outW - frameWidth) / 2
+            val dy = (outH - frameHeight) / 2
+            c.drawBitmap(
+                bmp,
+                Rect(0, 0, frameWidth, frameHeight),
+                Rect(dx, dy, dx + frameWidth, dy + frameHeight),
+                null
+            )
+            val out = ByteArrayOutputStream(64 * 1024)
+            cb.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
             frames.put(out.toByteArray())
         } catch (e: Exception) {
             // kihagyunk egy képkockát
@@ -224,7 +257,7 @@ class ScreenCastService : Service() {
         handler?.post { resizeCapture() }
     }
 
-    /** Forgatáskor új méretre állítja a felvételt. */
+    /** Forgatáskor új méretre állítja a felvételt (a tévének küldött kép mérete nem változik). */
     private fun resizeCapture() {
         if (stopping || virtualDisplay == null) return
         val ow = width
@@ -305,6 +338,8 @@ class ScreenCastService : Service() {
         thread = null
         handler = null
         bitmap = null
+        canvasBitmap = null
+        drawCanvas = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

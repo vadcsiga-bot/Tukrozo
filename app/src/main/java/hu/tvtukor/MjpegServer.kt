@@ -9,6 +9,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 private val ISO = Charsets.ISO_8859_1
@@ -19,11 +20,10 @@ private const val STREAM_PAGE = """<!DOCTYPE html>
 </head><body><img id="i" src="/stream">
 <script>
 var i=document.getElementById('i');
-function fit(){var w=i.naturalWidth,h=i.naturalHeight;if(!w||!h)return;
-var W=window.innerWidth,H=window.innerHeight;var s=Math.min(W/w,H/h);
-i.style.width=Math.round(w*s)+'px';i.style.height=Math.round(h*s)+'px';
-i.style.left=Math.round((W-w*s)/2)+'px';i.style.top=Math.round((H-h*s)/2)+'px';}
-setInterval(fit,500);
+function fit(){var W=window.innerWidth,H=window.innerHeight;var w=Math.min(W,H*16/9);var h=w*9/16;
+i.style.width=Math.round(w)+'px';i.style.height=Math.round(h)+'px';
+i.style.left=Math.round((W-w)/2)+'px';i.style.top=Math.round((H-h)/2)+'px';}
+fit();setInterval(fit,1000);window.onresize=fit;
 </script></body></html>"""
 
 private const val POLL_PAGE = """<!DOCTYPE html>
@@ -32,14 +32,14 @@ private const val POLL_PAGE = """<!DOCTYPE html>
 </head><body><img id="i">
 <script>
 var i=document.getElementById('i');
-function fit(){var w=i.naturalWidth,h=i.naturalHeight;if(!w||!h)return;
-var W=window.innerWidth,H=window.innerHeight;var s=Math.min(W/w,H/h);
-i.style.width=Math.round(w*s)+'px';i.style.height=Math.round(h*s)+'px';
-i.style.left=Math.round((W-w*s)/2)+'px';i.style.top=Math.round((H-h*s)/2)+'px';}
+function fit(){var W=window.innerWidth,H=window.innerHeight;var w=Math.min(W,H*16/9);var h=w*9/16;
+i.style.width=Math.round(w)+'px';i.style.height=Math.round(h)+'px';
+i.style.left=Math.round((W-w)/2)+'px';i.style.top=Math.round((H-h)/2)+'px';}
 function next(){i.src='/snapshot.jpg?t='+new Date().getTime();}
-i.onload=function(){fit();setTimeout(next,30);};
-i.onerror=function(){setTimeout(next,500);};
-next();
+i.onload=function(){next();};
+i.onerror=function(){setTimeout(next,300);};
+fit();next();
+window.onresize=fit;setInterval(fit,1000);
 </script></body></html>"""
 
 /** Egyszerű HTTP-szerver: / (MJPEG oldal), /p (képkocka-lekérdezős oldal), /stream, /snapshot.jpg */
@@ -47,6 +47,7 @@ class MjpegServer(private val port: Int, private val frames: FrameBuffer) {
 
     private val pool = Executors.newCachedThreadPool()
     private val clients = HashSet<Socket>()
+    private val lastSeqByIp = ConcurrentHashMap<String, Long>()
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
 
@@ -86,6 +87,7 @@ class MjpegServer(private val port: Int, private val frames: FrameBuffer) {
         synchronized(clients) { clients.add(s) }
         try {
             s.tcpNoDelay = true
+            s.sendBufferSize = 32 * 1024 // kis puffer: nem gyűlnek fel régi képkockák
             s.soTimeout = 10000
             val reader = BufferedReader(InputStreamReader(s.getInputStream(), ISO))
             val requestLine = reader.readLine() ?: return
@@ -101,9 +103,15 @@ class MjpegServer(private val port: Int, private val frames: FrameBuffer) {
                 "/p" -> sendBytes(out, "200 OK", "text/html; charset=utf-8", POLL_PAGE.toByteArray(Charsets.UTF_8))
                 "/stream" -> sendStream(out)
                 "/snapshot.jpg" -> {
-                    val d = frames.latest()
-                    if (d == null) sendBytes(out, "503 Service Unavailable", "text/plain", "Nincs kep".toByteArray())
-                    else sendBytes(out, "200 OK", "image/jpeg", d)
+                    val ip = s.inetAddress?.hostAddress ?: "x"
+                    val last = lastSeqByIp[ip] ?: 0L
+                    val (d, sq) = frames.await(last, 1000)
+                    if (d == null) {
+                        sendBytes(out, "503 Service Unavailable", "text/plain", "Nincs kep".toByteArray())
+                    } else {
+                        lastSeqByIp[ip] = sq
+                        sendBytes(out, "200 OK", "image/jpeg", d)
+                    }
                 }
                 else -> sendBytes(out, "404 Not Found", "text/plain", "404".toByteArray())
             }

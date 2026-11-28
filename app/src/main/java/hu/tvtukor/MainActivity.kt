@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -31,7 +32,7 @@ class MainActivity : Activity() {
     private lateinit var backupText: TextView
     private lateinit var button: Button
     private lateinit var qualityGroup: RadioGroup
-    private var maxSide = 1280
+    private var maxSide = 960
 
     private val refresh = object : Runnable {
         override fun run() {
@@ -108,9 +109,10 @@ class MainActivity : Activity() {
 
         qualityGroup = RadioGroup(this)
         val options = listOf(
-            Pair("Gyors (kisebb késés)", 960),
+            Pair("Villám – leggyorsabb, durvább kép", 640),
+            Pair("Gyors (ajánlott)", 960),
             Pair("Kiegyensúlyozott", 1280),
-            Pair("Éles (nagyobb terhelés)", 1600)
+            Pair("Éles – nagyobb terhelés", 1600)
         )
         for (o in options) {
             val rb = RadioButton(this)
@@ -131,6 +133,12 @@ class MainActivity : Activity() {
         button.textSize = 18f
         button.setOnClickListener { onButton() }
         root.addView(button, lp(28))
+
+        val tip = TextView(this)
+        tip.text = "Tipp: videóhoz és játékhoz fordítsd fekvő helyzetbe a telefont, így kitölti a tévé képernyőjét. Mindig a teljes képernyő kerül megosztásra."
+        tip.textSize = 13f
+        tip.setTextColor(Color.parseColor("#999999"))
+        root.addView(tip, lp(20))
 
         val scroll = ScrollView(this)
         scroll.addView(root)
@@ -165,7 +173,13 @@ class MainActivity : Activity() {
             startService(Intent(this, ScreenCastService::class.java).setAction(ScreenCastService.ACTION_STOP))
         } else {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+            val captureIntent = if (Build.VERSION.SDK_INT >= 34) {
+                // csak a teljes képernyő választható, nincs "egy alkalmazás" opció
+                mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                mpm.createScreenCaptureIntent()
+            }
+            startActivityForResult(captureIntent, REQ_CAPTURE)
         }
     }
 
