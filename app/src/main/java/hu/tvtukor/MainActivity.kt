@@ -43,6 +43,9 @@ class MainActivity : Activity() {
     private lateinit var dlnaFpsGroup: RadioGroup
     private lateinit var browserFpsGroup: RadioGroup
     private lateinit var mimeGroup: RadioGroup
+    private lateinit var audioGroup: RadioGroup
+    private lateinit var profileGroup: RadioGroup
+    private lateinit var extGroup: RadioGroup
     private lateinit var logView: TextView
 
     private var dlnaMode = true
@@ -51,6 +54,9 @@ class MainActivity : Activity() {
     private var dlnaFps = 30
     private var browserFps = 15
     private var mimeIdx = 0
+    private var audioMode = 0
+    private var profileIdx = 0
+    private var extIdx = 0
     private val renderers = ArrayList<Renderer>()
 
     private val refresh = object : Runnable {
@@ -177,6 +183,36 @@ class MainActivity : Activity() {
             if (rb != null) mimeIdx = rb.tag as Int
         }
         dlnaBox.addView(mimeGroup, lp(4))
+        dlnaBox.addView(label("Hang", 16f, "#FFFFFF"), lp(20))
+        audioGroup = RadioGroup(this)
+        addRadio(audioGroup, "Nincs hang (csak kép – ezzel kezdd)", 0, true)
+        addRadio(audioGroup, "AAC, 48 kHz", 1, false)
+        addRadio(audioGroup, "AAC, 44,1 kHz", 2, false)
+        audioGroup.setOnCheckedChangeListener { g, id ->
+            val rb = g.findViewById<RadioButton>(id)
+            if (rb != null) audioMode = rb.tag as Int
+        }
+        dlnaBox.addView(audioGroup, lp(4))
+        dlnaBox.addView(label("Videóprofil", 16f, "#FFFFFF"), lp(20))
+        profileGroup = RadioGroup(this)
+        addRadio(profileGroup, "Baseline (legbiztosabb)", 0, true)
+        addRadio(profileGroup, "Main", 1, false)
+        addRadio(profileGroup, "High", 2, false)
+        profileGroup.setOnCheckedChangeListener { g, id ->
+            val rb = g.findViewById<RadioButton>(id)
+            if (rb != null) profileIdx = rb.tag as Int
+        }
+        dlnaBox.addView(profileGroup, lp(4))
+        dlnaBox.addView(label("Fájlnév kiterjesztése", 16f, "#FFFFFF"), lp(20))
+        extGroup = RadioGroup(this)
+        addRadio(extGroup, ".ts", 0, true)
+        addRadio(extGroup, ".mpg", 1, false)
+        addRadio(extGroup, ".m2ts", 2, false)
+        extGroup.setOnCheckedChangeListener { g, id ->
+            val rb = g.findViewById<RadioButton>(id)
+            if (rb != null) extIdx = rb.tag as Int
+        }
+        dlnaBox.addView(extGroup, lp(4))
         logView = label("", 12f, "#888888")
         logView.typeface = Typeface.MONOSPACE
         logView.setTextIsSelectable(true)
@@ -287,6 +323,9 @@ class MainActivity : Activity() {
         for (i in 0 until dlnaFpsGroup.childCount) dlnaFpsGroup.getChildAt(i).isEnabled = !running
         for (i in 0 until browserFpsGroup.childCount) browserFpsGroup.getChildAt(i).isEnabled = !running
         for (i in 0 until mimeGroup.childCount) mimeGroup.getChildAt(i).isEnabled = !running
+        for (i in 0 until audioGroup.childCount) audioGroup.getChildAt(i).isEnabled = !running
+        for (i in 0 until profileGroup.childCount) profileGroup.getChildAt(i).isEnabled = !running
+        for (i in 0 until extGroup.childCount) extGroup.getChildAt(i).isEnabled = !running
         logView.text = DlnaCastService.logText
 
         dlnaBox.visibility = if (dlnaMode) View.VISIBLE else View.GONE
@@ -364,6 +403,9 @@ class MainActivity : Activity() {
                     .putExtra(DlnaCastService.EXTRA_NAME, r.name)
                     .putExtra(DlnaCastService.EXTRA_MIME, mimeIdx)
                     .putExtra(DlnaCastService.EXTRA_FPS, dlnaFps)
+                    .putExtra(DlnaCastService.EXTRA_AUDIO, audioMode)
+                    .putExtra(DlnaCastService.EXTRA_PROFILE, profileIdx)
+                    .putExtra(DlnaCastService.EXTRA_EXT, extIdx)
             } else {
                 i = Intent(this, ScreenCastService::class.java)
                     .setAction(ScreenCastService.ACTION_START)

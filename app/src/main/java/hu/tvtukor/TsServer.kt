@@ -128,7 +128,7 @@ class TsServer(
             val path = (parts.getOrNull(1) ?: "/").substringBefore('?')
             val out = s.getOutputStream()
 
-            if (path != "/live.ts") {
+            if (!path.startsWith("/live.")) {
                 val body = "404"
                 out.write(
                     ("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body")

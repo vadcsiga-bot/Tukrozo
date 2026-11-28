@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream
 class TsMuxer(
     private val hasAudio: Boolean,
     private val baseUs: Long,
+    private val audioRate: Int = 48000,
     private val clockUs: () -> Long = { System.nanoTime() / 1000 },
     private val sink: (ByteArray, Boolean) -> Unit
 ) {
@@ -235,7 +236,7 @@ class TsMuxer(
         val adts = ByteArray(frameLen)
         adts[0] = 0xFF.toByte()
         adts[1] = 0xF1.toByte()
-        adts[2] = 0x4C.toByte() // AAC-LC, 48000 Hz
+        adts[2] = (0x40 or ((if (audioRate == 44100) 4 else 3) shl 2)).toByte() // AAC-LC, 48000 vagy 44100 Hz
         adts[3] = (0x80 or ((frameLen shr 11) and 0x03)).toByte() // 2 csatorna
         adts[4] = ((frameLen shr 3) and 0xFF).toByte()
         adts[5] = (((frameLen and 7) shl 5) or 0x1F).toByte()

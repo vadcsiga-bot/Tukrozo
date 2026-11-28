@@ -49,11 +49,14 @@ class DlnaCastService : Service() {
         const val EXTRA_NAME = "name"
         const val EXTRA_MIME = "mime"
         const val EXTRA_FPS = "fps"
+        const val EXTRA_AUDIO = "audio"
+        const val EXTRA_PROFILE = "profile"
+        const val EXTRA_EXT = "ext"
         const val TS_PORT = 8081
         private const val CHANNEL_ID = "cast"
         private const val NOTIF_ID = 2
         val MIMES = arrayOf("video/mpeg", "video/vnd.dlna.mpeg-tts", "video/mp2t")
-        private const val AUDIO_RATE = 48000
+        val EXTS = arrayOf("ts", "mpg", "m2ts")
 
         private val logLines = ArrayList<String>()
 
@@ -96,6 +99,7 @@ class DlnaCastService : Service() {
     private var renderer: Renderer? = null
     private var glStreamer: GlStreamer? = null
     @Volatile private var clientSeen = false
+    private var audioRate = 48000
 
     @Volatile private var stopping = false
     private var started = false
@@ -117,6 +121,9 @@ class DlnaCastService : Service() {
                 val type = intent.getStringExtra(EXTRA_TYPE)
                 val mimeIdx = intent.getIntExtra(EXTRA_MIME, 0)
                 val fps = intent.getIntExtra(EXTRA_FPS, 30)
+                val audioMode = intent.getIntExtra(EXTRA_AUDIO, 0)
+                val profileIdx = intent.getIntExtra(EXTRA_PROFILE, 0)
+                val extIdx = intent.getIntExtra(EXTRA_EXT, 0)
                 val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
                     intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
                 } else {
@@ -125,14 +132,18 @@ class DlnaCastService : Service() {
                 if (data == null || code != Activity.RESULT_OK || ctrl == null || type == null) {
                     stopCasting()
                 } else {
-                    startCasting(code, data, res, fps, Renderer(name, ctrl, type), mimeIdx)
+                    startCasting(code, data, res, fps, audioMode, profileIdx, extIdx, Renderer(name, ctrl, type), mimeIdx)
                 }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startCasting(code: Int, data: Intent, res: Int, fpsIn: Int, r: Renderer, mimeIdx: Int) {
+    private fun startCasting(
+        code: Int, data: Intent, res: Int, fpsIn: Int,
+        audioMode: Int, profileIdx: Int, extIdx: Int,
+        r: Renderer, mimeIdx: Int
+    ) {
         started = true
         renderer = r
         status = "Indítás..."
@@ -163,10 +174,17 @@ class DlnaCastService : Service() {
             val h = size.second
             val bitrate = size.third
 
-            val hasAudio = setupAudio(proj)
-            addLog(if (hasAudio) "Hang: be (AAC, 48 kHz)" else "Hang: nincs (Android 10+ és hangengedély kell)")
+            audioRate = if (audioMode == 2) 44100 else 48000
+            val hasAudio = if (audioMode == 0) false else setupAudio(proj)
+            addLog(
+                when {
+                    audioMode == 0 -> "Hang: kikapcsolva"
+                    hasAudio -> "Hang: be (AAC, ${audioRate / 1000.0} kHz)"
+                    else -> "Hang: nem indítható (Android 10+ és hangengedély kell)"
+                }
+            )
             val baseUs = System.nanoTime() / 1000
-            val mux = TsMuxer(hasAudio, baseUs) { chunk, key -> broadcaster.push(chunk, key) }
+            val mux = TsMuxer(hasAudio, baseUs, audioRate) { chunk, key -> broadcaster.push(chunk, key) }
             muxer = mux
             broadcaster.onNeedKey = { requestKeyFrame() }
             broadcaster.onClientConnected = {
@@ -175,7 +193,7 @@ class DlnaCastService : Service() {
             }
 
             val br = if (fps <= 15) bitrate * 3 / 4 else bitrate
-            val enc = createVideoEncoder(w, h, br, fps)
+            val enc = createVideoEncoder(w, h, br, fps, profileIdx)
             videoEncoder = enc
             val encSurface = enc.createInputSurface()
             enc.start()
@@ -199,13 +217,14 @@ class DlnaCastService : Service() {
 
             Thread { videoLoop(baseUs) }.start()
             if (hasAudio) Thread { audioLoop() }.start()
-            Thread { connectTv(r, idx) }.start()
+            val extI = if (extIdx in EXTS.indices) extIdx else 0
+            Thread { connectTv(r, idx, extI) }.start()
         } catch (e: Exception) {
             fail("Hiba: ${e.message ?: "az indítás nem sikerült"}")
         }
     }
 
-    private fun createVideoEncoder(w: Int, h: Int, bitrate: Int, fps: Int): MediaCodec {
+    private fun createVideoEncoder(w: Int, h: Int, bitrate: Int, fps: Int, profileIdx: Int): MediaCodec {
         fun makeFormat(profile: Int, level: Int, cbr: Boolean): MediaFormat {
             val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
             f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -219,16 +238,24 @@ class DlnaCastService : Service() {
             }
             f.setInteger("prepend-sps-pps-to-idr-frames", 1)
             if (Build.VERSION.SDK_INT >= 23) f.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            if (Build.VERSION.SDK_INT >= 29) f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) // nincs B-képkocka
             if (Build.VERSION.SDK_INT >= 30) f.setInteger(MediaFormat.KEY_LATENCY, 1)
             return f
         }
 
-        val high = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+        val base = MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
         val main = MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+        val high = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+        val l40 = MediaCodecInfo.CodecProfileLevel.AVCLevel4
         val l41 = MediaCodecInfo.CodecProfileLevel.AVCLevel41
+        val first = when (profileIdx) {
+            1 -> Triple("Main 4.0, CBR", main to l40, true)
+            2 -> Triple("High 4.1, CBR", high to l41, true)
+            else -> Triple("Baseline 4.0, CBR", base to l40, true)
+        }
         val attempts = listOf(
-            Triple("High 4.1, CBR", high to l41, true),
-            Triple("Main 4.1, CBR", main to l41, true),
+            first,
+            Triple("Main 4.0, CBR", main to l40, true),
             Triple("alapértelmezett profil, CBR", 0 to 0, true),
             Triple("alapértelmezett profil", 0 to 0, false)
         )
@@ -259,7 +286,7 @@ class DlnaCastService : Service() {
                 .build()
             val fmt = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(AUDIO_RATE)
+                .setSampleRate(audioRate)
                 .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                 .build()
             rec = AudioRecord.Builder()
@@ -267,7 +294,7 @@ class DlnaCastService : Service() {
                 .setBufferSizeInBytes(16384)
                 .setAudioPlaybackCaptureConfig(cfg)
                 .build()
-            val af = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, AUDIO_RATE, 2)
+            val af = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, audioRate, 2)
             af.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             af.setInteger(MediaFormat.KEY_BIT_RATE, 128000)
             af.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
@@ -366,7 +393,7 @@ class DlnaCastService : Service() {
                     if (ib != null) {
                         ib.clear()
                         ib.put(pcm, 0, n)
-                        val pts = startUs + totalSamples * 1_000_000L / AUDIO_RATE
+                        val pts = startUs + totalSamples * 1_000_000L / audioRate
                         enc.queueInputBuffer(inIdx, 0, n, pts, 0)
                         totalSamples += (n / 4).toLong()
                     }
@@ -390,7 +417,7 @@ class DlnaCastService : Service() {
         }
     }
 
-    private fun connectTv(r: Renderer, mimeIdx: Int) {
+    private fun connectTv(r: Renderer, mimeIdx: Int, extIdx: Int) {
         try {
             Thread.sleep(400)
             if (stopping) return
@@ -400,7 +427,7 @@ class DlnaCastService : Service() {
                 return
             }
             status = "Csatlakozás a tévéhez..."
-            val url = "http://$ip:$TS_PORT/live.ts"
+            val url = "http://$ip:$TS_PORT/live.${EXTS[extIdx]}"
             addLog("Tévé: ${r.name}")
             addLog("Stream címe: $url (${MIMES[mimeIdx]})")
             Upnp.stop(r) // ha valami már megy a tévén; a hibát nem vesszük figyelembe
