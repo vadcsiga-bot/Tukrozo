@@ -16,6 +16,7 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -27,12 +28,25 @@ class MainActivity : Activity() {
 
     private val REQ_CAPTURE = 100
     private val handler = Handler(Looper.getMainLooper())
+
     private lateinit var statusText: TextView
     private lateinit var addressText: TextView
     private lateinit var backupText: TextView
+    private lateinit var tvStatusText: TextView
     private lateinit var button: Button
-    private lateinit var qualityGroup: RadioGroup
-    private var maxSide = 960
+    private lateinit var scanButton: Button
+    private lateinit var modeGroup: RadioGroup
+    private lateinit var browserBox: LinearLayout
+    private lateinit var dlnaBox: LinearLayout
+    private lateinit var browserQuality: RadioGroup
+    private lateinit var dlnaQuality: RadioGroup
+    private lateinit var tvGroup: RadioGroup
+    private lateinit var altMime: CheckBox
+
+    private var dlnaMode = true
+    private var browserSide = 960
+    private var dlnaRes = 720
+    private val renderers = ArrayList<Renderer>()
 
     private val refresh = object : Runnable {
         override fun run() {
@@ -44,11 +58,14 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
+        val need = ArrayList<String>()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-        }
+        ) need.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT >= 23 &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.RECORD_AUDIO)
+        if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1)
     }
 
     override fun onResume() {
@@ -71,116 +88,212 @@ class MainActivity : Activity() {
         return p
     }
 
+    private fun label(text: String, size: Float, color: String, bold: Boolean = false): TextView {
+        val t = TextView(this)
+        t.text = text
+        t.textSize = size
+        t.setTextColor(Color.parseColor(color))
+        if (bold) t.setTypeface(null, Typeface.BOLD)
+        return t
+    }
+
+    private fun addRadio(group: RadioGroup, text: String, tag: Int, checked: Boolean) {
+        val rb = RadioButton(this)
+        rb.id = View.generateViewId()
+        rb.text = text
+        rb.tag = tag
+        rb.setTextColor(Color.WHITE)
+        group.addView(rb)
+        if (checked) rb.isChecked = true
+    }
+
     private fun buildUi() {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
         root.setPadding(dp(24), dp(32), dp(24), dp(24))
         root.setBackgroundColor(Color.parseColor("#121212"))
 
-        val title = TextView(this)
-        title.text = "TV Tükör"
-        title.textSize = 30f
-        title.setTextColor(Color.WHITE)
-        title.setTypeface(null, Typeface.BOLD)
-        root.addView(title, lp(0))
+        root.addView(label("TV Tükör", 30f, "#FFFFFF", true), lp(0))
 
-        statusText = TextView(this)
-        statusText.textSize = 16f
-        statusText.setTextColor(Color.parseColor("#CCCCCC"))
+        // mód
+        root.addView(label("Mód", 16f, "#FFFFFF"), lp(20))
+        modeGroup = RadioGroup(this)
+        addRadio(modeGroup, "DLNA – folyamatos kép és hang (ajánlott)", 1, true)
+        addRadio(modeGroup, "Böngésző – régi módszer", 0, false)
+        modeGroup.setOnCheckedChangeListener { g, id ->
+            val rb = g.findViewById<RadioButton>(id)
+            if (rb != null) dlnaMode = (rb.tag as Int) == 1
+            updateUi()
+        }
+        root.addView(modeGroup, lp(4))
+
+        statusText = label("", 16f, "#CCCCCC")
         root.addView(statusText, lp(16))
 
-        addressText = TextView(this)
-        addressText.textSize = 24f
-        addressText.setTextColor(Color.parseColor("#64B5F6"))
-        addressText.setTypeface(null, Typeface.BOLD)
-        addressText.setTextIsSelectable(true)
-        root.addView(addressText, lp(8))
-
-        backupText = TextView(this)
-        backupText.textSize = 14f
-        backupText.setTextColor(Color.parseColor("#999999"))
-        root.addView(backupText, lp(8))
-
-        val qualityLabel = TextView(this)
-        qualityLabel.text = "Minőség"
-        qualityLabel.textSize = 16f
-        qualityLabel.setTextColor(Color.WHITE)
-        root.addView(qualityLabel, lp(28))
-
-        qualityGroup = RadioGroup(this)
-        val options = listOf(
-            Pair("Villám – leggyorsabb, durvább kép", 640),
-            Pair("Gyors (ajánlott)", 960),
-            Pair("Kiegyensúlyozott", 1280),
-            Pair("Éles – nagyobb terhelés", 1600)
-        )
-        for (o in options) {
-            val rb = RadioButton(this)
-            rb.id = View.generateViewId()
-            rb.text = o.first
-            rb.tag = o.second
-            rb.setTextColor(Color.WHITE)
-            qualityGroup.addView(rb)
-            if (o.second == maxSide) rb.isChecked = true
-        }
-        qualityGroup.setOnCheckedChangeListener { g, id ->
+        // DLNA rész
+        dlnaBox = LinearLayout(this)
+        dlnaBox.orientation = LinearLayout.VERTICAL
+        scanButton = Button(this)
+        scanButton.text = "Tévé keresése"
+        scanButton.setOnClickListener { scanTvs() }
+        dlnaBox.addView(scanButton, lp(8))
+        tvStatusText = label("Nyomd meg a Tévé keresése gombot (a tévé legyen bekapcsolva).", 14f, "#999999")
+        dlnaBox.addView(tvStatusText, lp(8))
+        tvGroup = RadioGroup(this)
+        dlnaBox.addView(tvGroup, lp(4))
+        dlnaBox.addView(label("Képméret", 16f, "#FFFFFF"), lp(20))
+        dlnaQuality = RadioGroup(this)
+        addRadio(dlnaQuality, "Alap – 720p (ajánlott)", 720, true)
+        addRadio(dlnaQuality, "Éles – 1080p", 1080, false)
+        addRadio(dlnaQuality, "Gyors – 540p (gyenge wifihez)", 540, false)
+        dlnaQuality.setOnCheckedChangeListener { g, id ->
             val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) maxSide = rb.tag as Int
+            if (rb != null) dlnaRes = rb.tag as Int
         }
-        root.addView(qualityGroup, lp(4))
+        dlnaBox.addView(dlnaQuality, lp(4))
+        altMime = CheckBox(this)
+        altMime.text = "Alternatív típus (ha a tévé nem indítja a képet)"
+        altMime.setTextColor(Color.WHITE)
+        dlnaBox.addView(altMime, lp(12))
+        root.addView(dlnaBox, lp(0))
+
+        // böngészős rész
+        browserBox = LinearLayout(this)
+        browserBox.orientation = LinearLayout.VERTICAL
+        addressText = label("", 24f, "#64B5F6", true)
+        addressText.setTextIsSelectable(true)
+        browserBox.addView(addressText, lp(8))
+        backupText = label("", 14f, "#999999")
+        browserBox.addView(backupText, lp(8))
+        browserBox.addView(label("Minőség", 16f, "#FFFFFF"), lp(20))
+        browserQuality = RadioGroup(this)
+        addRadio(browserQuality, "Villám – leggyorsabb, durvább kép", 640, false)
+        addRadio(browserQuality, "Gyors (ajánlott)", 960, true)
+        addRadio(browserQuality, "Kiegyensúlyozott", 1280, false)
+        addRadio(browserQuality, "Éles – nagyobb terhelés", 1600, false)
+        browserQuality.setOnCheckedChangeListener { g, id ->
+            val rb = g.findViewById<RadioButton>(id)
+            if (rb != null) browserSide = rb.tag as Int
+        }
+        browserBox.addView(browserQuality, lp(4))
+        root.addView(browserBox, lp(0))
 
         button = Button(this)
         button.textSize = 18f
         button.setOnClickListener { onButton() }
         root.addView(button, lp(28))
 
-        val tip = TextView(this)
-        tip.text = "Tipp: videóhoz és játékhoz fordítsd fekvő helyzetbe a telefont, így kitölti a tévé képernyőjét. Mindig a teljes képernyő kerül megosztásra."
-        tip.textSize = 13f
-        tip.setTextColor(Color.parseColor("#999999"))
-        root.addView(tip, lp(20))
+        root.addView(
+            label(
+                "Tipp: videóhoz és játékhoz fordítsd fekvő helyzetbe a telefont, így kitölti a tévé képernyőjét. Mindig a teljes képernyő kerül megosztásra.",
+                13f, "#999999"
+            ), lp(20)
+        )
 
         val scroll = ScrollView(this)
         scroll.addView(root)
         setContentView(scroll)
     }
 
-    private fun updateUi() {
-        val running = ScreenCastService.running
-        val ip = localIpAddress()
-        button.text = if (running) "Leállítás" else "Indítás"
-        for (i in 0 until qualityGroup.childCount) {
-            qualityGroup.getChildAt(i).isEnabled = !running
-        }
-        if (ip == null) {
-            statusText.text = "Nincs wifi kapcsolat. Csatlakozz ugyanahhoz a wifi-hálózathoz, mint a tévé."
-            addressText.text = ""
-            backupText.text = ""
-        } else {
-            statusText.text = if (running) {
-                "Fut. A tévé böngészőjében nyisd meg ezt a címet:"
-            } else {
-                "Nincs elindítva. Indítás után a tévé böngészőjében ezt a címet kell megnyitni:"
+    private fun selectedRenderer(): Renderer? {
+        val id = tvGroup.checkedRadioButtonId
+        if (id == -1) return null
+        val rb = tvGroup.findViewById<RadioButton>(id) ?: return null
+        val idx = rb.tag as Int
+        return renderers.getOrNull(idx)
+    }
+
+    private fun scanTvs() {
+        scanButton.isEnabled = false
+        tvStatusText.text = "Keresés folyamatban (kb. 5 másodperc)..."
+        Thread {
+            val list = try {
+                Upnp.discover(this)
+            } catch (e: Exception) {
+                emptyList<Renderer>()
             }
-            addressText.text = "http://$ip:${ScreenCastService.PORT}"
-            backupText.text = "Ha a tévén nem jelenik meg a kép, próbáld ezt: http://$ip:${ScreenCastService.PORT}/p"
+            runOnUiThread { showRenderers(list) }
+        }.start()
+    }
+
+    private fun showRenderers(list: List<Renderer>) {
+        renderers.clear()
+        renderers.addAll(list)
+        tvGroup.removeAllViews()
+        for ((i, r) in renderers.withIndex()) {
+            addRadio(tvGroup, r.name, i, i == 0)
+        }
+        tvStatusText.text = if (renderers.isEmpty()) {
+            "Nem találtam tévét. Kapcsold be a tévét, ellenőrizd, hogy ugyanazon a wifin van-e, majd próbáld újra."
+        } else {
+            "Találatok: ${renderers.size}. Válaszd ki a tévét:"
+        }
+        scanButton.isEnabled = true
+    }
+
+    private fun updateUi() {
+        val bRun = ScreenCastService.running
+        val dRun = DlnaCastService.running
+        val running = bRun || dRun
+        button.text = if (running) "Leállítás" else "Indítás"
+
+        for (i in 0 until modeGroup.childCount) modeGroup.getChildAt(i).isEnabled = !running
+        for (i in 0 until dlnaQuality.childCount) dlnaQuality.getChildAt(i).isEnabled = !running
+        for (i in 0 until browserQuality.childCount) browserQuality.getChildAt(i).isEnabled = !running
+        for (i in 0 until tvGroup.childCount) tvGroup.getChildAt(i).isEnabled = !running
+        altMime.isEnabled = !running
+
+        dlnaBox.visibility = if (dlnaMode) View.VISIBLE else View.GONE
+        browserBox.visibility = if (dlnaMode) View.GONE else View.VISIBLE
+
+        if (dlnaMode) {
+            val st = DlnaCastService.status
+            statusText.text = when {
+                st.isNotEmpty() -> st
+                selectedRenderer() != null -> "Kész az indításra."
+                else -> "Először keresd meg a tévét."
+            }
+        } else {
+            val ip = localIpAddress()
+            if (ip == null) {
+                statusText.text = "Nincs wifi kapcsolat. Csatlakozz ugyanahhoz a wifi-hálózathoz, mint a tévé."
+                addressText.text = ""
+                backupText.text = ""
+            } else {
+                statusText.text = if (bRun) {
+                    "Fut. A tévé böngészőjében nyisd meg ezt a címet:"
+                } else {
+                    "Nincs elindítva. Indítás után a tévé böngészőjében ezt a címet kell megnyitni:"
+                }
+                addressText.text = "http://$ip:${ScreenCastService.PORT}"
+                backupText.text = "Ha a tévén nem jelenik meg a kép, próbáld ezt: http://$ip:${ScreenCastService.PORT}/p"
+            }
         }
     }
 
     @Suppress("DEPRECATION")
     private fun onButton() {
-        if (ScreenCastService.running) {
-            startService(Intent(this, ScreenCastService::class.java).setAction(ScreenCastService.ACTION_STOP))
-        } else {
-            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val captureIntent = if (Build.VERSION.SDK_INT >= 34) {
-                // csak a teljes képernyő választható, nincs "egy alkalmazás" opció
-                mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-            } else {
-                mpm.createScreenCaptureIntent()
+        if (ScreenCastService.running || DlnaCastService.running) {
+            if (ScreenCastService.running) {
+                startService(Intent(this, ScreenCastService::class.java).setAction(ScreenCastService.ACTION_STOP))
             }
-            startActivityForResult(captureIntent, REQ_CAPTURE)
+            if (DlnaCastService.running) {
+                startService(Intent(this, DlnaCastService::class.java).setAction(DlnaCastService.ACTION_STOP))
+            }
+            return
         }
+        if (dlnaMode && selectedRenderer() == null) {
+            Toast.makeText(this, "Előbb keresd meg és válaszd ki a tévét.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val captureIntent = if (Build.VERSION.SDK_INT >= 34) {
+            // csak a teljes képernyő választható, nincs "egy alkalmazás" opció
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
+        startActivityForResult(captureIntent, REQ_CAPTURE)
     }
 
     @Suppress("DEPRECATION")
@@ -188,11 +301,29 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_CAPTURE) return
         if (resultCode == RESULT_OK && data != null) {
-            val i = Intent(this, ScreenCastService::class.java)
-                .setAction(ScreenCastService.ACTION_START)
-                .putExtra(ScreenCastService.EXTRA_CODE, resultCode)
-                .putExtra(ScreenCastService.EXTRA_DATA, data)
-                .putExtra(ScreenCastService.EXTRA_SIDE, maxSide)
+            val i: Intent
+            if (dlnaMode) {
+                val r = selectedRenderer()
+                if (r == null) {
+                    Toast.makeText(this, "Nincs kiválasztott tévé.", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                i = Intent(this, DlnaCastService::class.java)
+                    .setAction(DlnaCastService.ACTION_START)
+                    .putExtra(DlnaCastService.EXTRA_CODE, resultCode)
+                    .putExtra(DlnaCastService.EXTRA_DATA, data)
+                    .putExtra(DlnaCastService.EXTRA_RES, dlnaRes)
+                    .putExtra(DlnaCastService.EXTRA_CTRL, r.controlUrl)
+                    .putExtra(DlnaCastService.EXTRA_TYPE, r.serviceType)
+                    .putExtra(DlnaCastService.EXTRA_NAME, r.name)
+                    .putExtra(DlnaCastService.EXTRA_MIME, if (altMime.isChecked) 1 else 0)
+            } else {
+                i = Intent(this, ScreenCastService::class.java)
+                    .setAction(ScreenCastService.ACTION_START)
+                    .putExtra(ScreenCastService.EXTRA_CODE, resultCode)
+                    .putExtra(ScreenCastService.EXTRA_DATA, data)
+                    .putExtra(ScreenCastService.EXTRA_SIDE, browserSide)
+            }
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
         } else {
             Toast.makeText(this, "A képernyőfelvétel nincs engedélyezve.", Toast.LENGTH_SHORT).show()
