@@ -13,6 +13,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.Icon
@@ -39,6 +40,7 @@ class ScreenCastService : Service() {
         const val EXTRA_DATA = "data"
         const val EXTRA_SIDE = "side"
         const val EXTRA_FPS = "fps"
+        const val EXTRA_AUTO = "auto"
         const val PORT = 8080
         private const val CHANNEL_ID = "cast"
         private const val NOTIF_ID = 1
@@ -59,6 +61,17 @@ class ScreenCastService : Service() {
     private var maxSide = 960
     private var jpegQuality = 50
     private var minInterval = 66L
+    private var baseQuality = 50
+    private var targetFps = 15
+    private var autoAdapt = true
+    @Volatile private var level = 0
+    private var costEma = 0.0
+    private var lastAdjust = 0L
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    // (méretezés, minőségváltozás) – a tévé sebességéhez igazodva lépked
+    private val levels = listOf(
+        1.0 to 0, 1.0 to -12, 0.8 to -12, 0.65 to -15, 0.5 to -15, 0.4 to -20, 0.3 to -20
+    )
     private var outW = 960   // a tévének küldött fix 16:9 kép mérete
     private var outH = 540
     private var width = 0    // a telefon képének mérete ezen belül
@@ -95,6 +108,7 @@ class ScreenCastService : Service() {
                 val code = intent.getIntExtra(EXTRA_CODE, Activity.RESULT_CANCELED)
                 val side = intent.getIntExtra(EXTRA_SIDE, 960)
                 val fps = intent.getIntExtra(EXTRA_FPS, 15)
+                val auto = intent.getBooleanExtra(EXTRA_AUTO, true)
                 val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
                     intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
                 } else {
@@ -103,14 +117,14 @@ class ScreenCastService : Service() {
                 if (data == null || code != Activity.RESULT_OK) {
                     stopCasting()
                 } else {
-                    startCasting(code, data, side, fps)
+                    startCasting(code, data, side, fps, auto)
                 }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startCasting(code: Int, data: Intent, side: Int, fps: Int) {
+    private fun startCasting(code: Int, data: Intent, side: Int, fps: Int, auto: Boolean) {
         started = true
         maxSide = side
         jpegQuality = when {
@@ -120,7 +134,11 @@ class ScreenCastService : Service() {
             side <= 1600 -> 70
             else -> 75
         }
-        minInterval = 1000L / maxOf(1, minOf(fps, 60))
+        baseQuality = jpegQuality
+        targetFps = maxOf(1, minOf(fps, 60))
+        autoAdapt = auto
+        level = 0
+        minInterval = 1000L / targetFps
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val proj = mpm.getMediaProjection(code, data)
@@ -153,7 +171,7 @@ class ScreenCastService : Service() {
                 reader.surface, null, h
             )
 
-            val srv = MjpegServer(PORT, frames)
+            val srv = MjpegServer(PORT, frames) { busy, send, waited -> adapt(busy, send, waited) }
             srv.start()
             server = srv
             running = true
@@ -183,6 +201,25 @@ class ScreenCastService : Service() {
         val scale = minOf(outW.toDouble() / sw, outH.toDouble() / sh)
         width = maxOf(16, ((sw * scale).toInt() / 16) * 16)
         height = maxOf(16, ((sh * scale).toInt() / 2) * 2)
+    }
+
+    /** A tévé válaszidejéből dönt: ha lassú, kisebb/gyengébb képet küld, ha gyors, javít. */
+    private fun adapt(busyMs: Long, sendMs: Long, waitedMs: Long) {
+        val cost = (busyMs + sendMs).toDouble()
+        costEma = if (costEma == 0.0) cost else costEma * 0.8 + cost * 0.2
+        if (!autoAdapt) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAdjust < 700) return
+        val target = 1000.0 / targetFps
+        if (costEma > target * 1.25 && level < levels.size - 1) {
+            level++
+            lastAdjust = now
+            costEma = 0.0
+        } else if (costEma < target * 0.55 && waitedMs < 25 && level > 0) {
+            level--
+            lastAdjust = now
+            costEma = 0.0
+        }
     }
 
     private fun createReader(): ImageReader {
@@ -231,11 +268,16 @@ class ScreenCastService : Service() {
         val bmp = bitmap ?: return
         lastEncode = SystemClock.elapsedRealtime()
         try {
+            val lv = levels[minOf(level, levels.size - 1)]
+            val scale = lv.first
+            val quality = maxOf(25, baseQuality + lv.second)
+            val cw = ((outW * scale).toInt() / 2) * 2
+            val ch = ((cw * 9 / 16) / 2) * 2
             val existing = canvasBitmap
             val cb: Bitmap
-            if (existing == null || existing.width != outW || existing.height != outH) {
+            if (existing == null || existing.width != cw || existing.height != ch) {
                 existing?.recycle()
-                cb = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                cb = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
                 canvasBitmap = cb
                 drawCanvas = Canvas(cb)
             } else {
@@ -243,16 +285,18 @@ class ScreenCastService : Service() {
             }
             val c = drawCanvas ?: return
             c.drawColor(Color.BLACK)
-            val dx = (outW - frameWidth) / 2
-            val dy = (outH - frameHeight) / 2
+            val sw = (frameWidth * scale).toInt()
+            val sh = (frameHeight * scale).toInt()
+            val dx = (cw - sw) / 2
+            val dy = (ch - sh) / 2
             c.drawBitmap(
                 bmp,
                 Rect(0, 0, frameWidth, frameHeight),
-                Rect(dx, dy, dx + frameWidth, dy + frameHeight),
-                null
+                Rect(dx, dy, dx + sw, dy + sh),
+                paint
             )
             val out = ByteArrayOutputStream(64 * 1024)
-            cb.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+            cb.compress(Bitmap.CompressFormat.JPEG, quality, out)
             frames.put(out.toByteArray())
         } catch (e: Exception) {
             // kihagyunk egy képkockát

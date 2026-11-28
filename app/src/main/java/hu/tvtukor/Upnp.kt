@@ -164,13 +164,15 @@ object Upnp {
         }
     }
 
-    fun setUri(r: Renderer, streamUrl: String, mime: String): String? {
+    fun setUri(r: Renderer, streamUrl: String, mime: String, hls: Boolean = false): String? {
+        val protocolInfo = if (hls) "http-get:*:application/vnd.apple.mpegurl:*"
+        else "http-get:*:$mime:DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
         val didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" " +
             "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" " +
             "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">" +
             "<item id=\"1\" parentID=\"0\" restricted=\"1\"><dc:title>TV Tukor</dc:title>" +
             "<upnp:class>object.item.videoItem</upnp:class>" +
-            "<res protocolInfo=\"http-get:*:$mime:DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\">" +
+            "<res protocolInfo=\"$protocolInfo\">" +
             escapeXml(streamUrl) + "</res></item></DIDL-Lite>"
         val args = "<InstanceID>0</InstanceID><CurrentURI>${escapeXml(streamUrl)}</CurrentURI>" +
             "<CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>"

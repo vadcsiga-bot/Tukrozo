@@ -16,6 +16,7 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -25,6 +26,14 @@ import android.widget.Toast
 
 class MainActivity : Activity() {
 
+    companion object {
+        // módok
+        const val M_TS = 0        // DLNA – folyamatos TS
+        const val M_DLNA_HLS = 1  // DLNA – HLS
+        const val M_BROWSER_HLS = 2 // böngésző – videó (HLS)
+        const val M_JPEG = 3      // böngésző – képek (JPEG)
+    }
+
     private val REQ_CAPTURE = 100
     private val handler = Handler(Looper.getMainLooper())
 
@@ -32,30 +41,27 @@ class MainActivity : Activity() {
     private lateinit var addressText: TextView
     private lateinit var backupText: TextView
     private lateinit var tvStatusText: TextView
+    private lateinit var logView: TextView
     private lateinit var button: Button
     private lateinit var scanButton: Button
+    private lateinit var autoCheck: CheckBox
     private lateinit var modeGroup: RadioGroup
-    private lateinit var browserBox: LinearLayout
-    private lateinit var dlnaBox: LinearLayout
-    private lateinit var browserQuality: RadioGroup
-    private lateinit var dlnaQuality: RadioGroup
     private lateinit var tvGroup: RadioGroup
-    private lateinit var dlnaFpsGroup: RadioGroup
-    private lateinit var browserFpsGroup: RadioGroup
-    private lateinit var mimeGroup: RadioGroup
-    private lateinit var audioGroup: RadioGroup
-    private lateinit var profileGroup: RadioGroup
-    private lateinit var extGroup: RadioGroup
-    private lateinit var logView: TextView
+    private lateinit var tvBox: LinearLayout
+    private lateinit var videoBox: LinearLayout
+    private lateinit var tsBox: LinearLayout
+    private lateinit var jpegBox: LinearLayout
+    private lateinit var logBox: LinearLayout
+    private val allGroups = ArrayList<RadioGroup>()
 
-    private var dlnaMode = true
-    private var browserSide = 960
-    private var dlnaRes = 720
-    private var dlnaFps = 30
-    private var browserFps = 15
-    private var mimeIdx = 0
+    private var mode = M_JPEG
+    private var jpegSide = 960
+    private var jpegFps = 15
+    private var videoRes = 720
+    private var videoFps = 30
     private var audioMode = 0
     private var profileIdx = 0
+    private var mimeIdx = 0
     private var extIdx = 0
     private val renderers = ArrayList<Renderer>()
 
@@ -118,6 +124,28 @@ class MainActivity : Activity() {
         if (checked) rb.isChecked = true
     }
 
+    /** Címke + választó csoport egy dobozba. */
+    private fun addChoice(
+        box: LinearLayout, title: String,
+        options: List<Triple<String, Int, Boolean>>, onChange: (Int) -> Unit
+    ) {
+        box.addView(label(title, 16f, "#FFFFFF"), lp(20))
+        val g = RadioGroup(this)
+        for (o in options) addRadio(g, o.first, o.second, o.third)
+        g.setOnCheckedChangeListener { grp, id ->
+            val rb = grp.findViewById<RadioButton>(id)
+            if (rb != null) onChange(rb.tag as Int)
+        }
+        box.addView(g, lp(4))
+        allGroups.add(g)
+    }
+
+    private fun newBox(): LinearLayout {
+        val b = LinearLayout(this)
+        b.orientation = LinearLayout.VERTICAL
+        return b
+    }
+
     private fun buildUi() {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
@@ -126,136 +154,112 @@ class MainActivity : Activity() {
 
         root.addView(label("TV Tükör", 30f, "#FFFFFF", true), lp(0))
 
-        // mód
+        // ---- mód ----
         root.addView(label("Mód", 16f, "#FFFFFF"), lp(20))
         modeGroup = RadioGroup(this)
-        addRadio(modeGroup, "DLNA – folyamatos kép és hang (ajánlott)", 1, true)
-        addRadio(modeGroup, "Böngésző – régi módszer", 0, false)
+        addRadio(modeGroup, "Böngésző – képek, automatikus sebesség (ajánlott)", M_JPEG, true)
+        addRadio(modeGroup, "Böngésző – videó (HLS)", M_BROWSER_HLS, false)
+        addRadio(modeGroup, "DLNA – HLS", M_DLNA_HLS, false)
+        addRadio(modeGroup, "DLNA – folyamatos videó (TS)", M_TS, false)
         modeGroup.setOnCheckedChangeListener { g, id ->
             val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) dlnaMode = (rb.tag as Int) == 1
+            if (rb != null) mode = rb.tag as Int
             updateUi()
         }
         root.addView(modeGroup, lp(4))
+        allGroups.add(modeGroup)
 
         statusText = label("", 16f, "#CCCCCC")
         root.addView(statusText, lp(16))
 
-        // DLNA rész
-        dlnaBox = LinearLayout(this)
-        dlnaBox.orientation = LinearLayout.VERTICAL
+        // ---- DLNA tévé-választó (TS és DLNA-HLS) ----
+        tvBox = newBox()
         scanButton = Button(this)
         scanButton.text = "Tévé keresése"
         scanButton.setOnClickListener { scanTvs() }
-        dlnaBox.addView(scanButton, lp(8))
+        tvBox.addView(scanButton, lp(8))
         tvStatusText = label("Nyomd meg a Tévé keresése gombot (a tévé legyen bekapcsolva).", 14f, "#999999")
-        dlnaBox.addView(tvStatusText, lp(8))
+        tvBox.addView(tvStatusText, lp(8))
         tvGroup = RadioGroup(this)
-        dlnaBox.addView(tvGroup, lp(4))
-        dlnaBox.addView(label("Képméret", 16f, "#FFFFFF"), lp(20))
-        dlnaQuality = RadioGroup(this)
-        addRadio(dlnaQuality, "Alap – 720p (ajánlott)", 720, true)
-        addRadio(dlnaQuality, "Éles – 1080p", 1080, false)
-        addRadio(dlnaQuality, "Gyors – 540p (gyenge wifihez)", 540, false)
-        dlnaQuality.setOnCheckedChangeListener { g, id ->
-            val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) dlnaRes = rb.tag as Int
-        }
-        dlnaBox.addView(dlnaQuality, lp(4))
-        dlnaBox.addView(label("Képkockaszám (fps)", 16f, "#FFFFFF"), lp(20))
-        dlnaFpsGroup = RadioGroup(this)
-        addRadio(dlnaFpsGroup, "15 fps", 15, false)
-        addRadio(dlnaFpsGroup, "24 fps", 24, false)
-        addRadio(dlnaFpsGroup, "30 fps (ajánlott)", 30, true)
-        addRadio(dlnaFpsGroup, "60 fps", 60, false)
-        dlnaFpsGroup.setOnCheckedChangeListener { g, id ->
-            val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) dlnaFps = rb.tag as Int
-        }
-        dlnaBox.addView(dlnaFpsGroup, lp(4))
-        dlnaBox.addView(label("Adatfolyam típusa (ha a tévé nem indítja a képet, próbáld sorban)", 16f, "#FFFFFF"), lp(20))
-        mimeGroup = RadioGroup(this)
-        addRadio(mimeGroup, "1. Alap (video/mpeg)", 0, true)
-        addRadio(mimeGroup, "2. Alternatív (mpeg-tts)", 1, false)
-        addRadio(mimeGroup, "3. Alternatív (mp2t)", 2, false)
-        mimeGroup.setOnCheckedChangeListener { g, id ->
-            val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) mimeIdx = rb.tag as Int
-        }
-        dlnaBox.addView(mimeGroup, lp(4))
-        dlnaBox.addView(label("Hang", 16f, "#FFFFFF"), lp(20))
-        audioGroup = RadioGroup(this)
-        addRadio(audioGroup, "Nincs hang (csak kép – ezzel kezdd)", 0, true)
-        addRadio(audioGroup, "AAC, 48 kHz", 1, false)
-        addRadio(audioGroup, "AAC, 44,1 kHz", 2, false)
-        audioGroup.setOnCheckedChangeListener { g, id ->
-            val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) audioMode = rb.tag as Int
-        }
-        dlnaBox.addView(audioGroup, lp(4))
-        dlnaBox.addView(label("Videóprofil", 16f, "#FFFFFF"), lp(20))
-        profileGroup = RadioGroup(this)
-        addRadio(profileGroup, "Baseline (legbiztosabb)", 0, true)
-        addRadio(profileGroup, "Main", 1, false)
-        addRadio(profileGroup, "High", 2, false)
-        profileGroup.setOnCheckedChangeListener { g, id ->
-            val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) profileIdx = rb.tag as Int
-        }
-        dlnaBox.addView(profileGroup, lp(4))
-        dlnaBox.addView(label("Fájlnév kiterjesztése", 16f, "#FFFFFF"), lp(20))
-        extGroup = RadioGroup(this)
-        addRadio(extGroup, ".ts", 0, true)
-        addRadio(extGroup, ".mpg", 1, false)
-        addRadio(extGroup, ".m2ts", 2, false)
-        extGroup.setOnCheckedChangeListener { g, id ->
-            val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) extIdx = rb.tag as Int
-        }
-        dlnaBox.addView(extGroup, lp(4))
+        tvBox.addView(tvGroup, lp(4))
+        allGroups.add(tvGroup)
+        root.addView(tvBox, lp(0))
+
+        // ---- videós módok közös beállításai ----
+        videoBox = newBox()
+        addChoice(videoBox, "Képméret", listOf(
+            Triple("Alap – 720p (ajánlott)", 720, true),
+            Triple("Éles – 1080p", 1080, false),
+            Triple("Gyors – 540p (gyenge wifihez)", 540, false)
+        )) { videoRes = it }
+        addChoice(videoBox, "Képkockaszám (fps)", listOf(
+            Triple("15 fps", 15, false),
+            Triple("24 fps", 24, false),
+            Triple("30 fps (ajánlott)", 30, true),
+            Triple("60 fps", 60, false)
+        )) { videoFps = it }
+        addChoice(videoBox, "Hang", listOf(
+            Triple("Nincs hang (csak kép)", 0, true),
+            Triple("AAC, 48 kHz", 1, false),
+            Triple("AAC, 44,1 kHz", 2, false),
+            Triple("AAC-LATM, 48 kHz (DVB-s tévékhez)", 3, false)
+        )) { audioMode = it }
+        addChoice(videoBox, "Videóprofil", listOf(
+            Triple("Baseline (legbiztosabb)", 0, true),
+            Triple("Main", 1, false),
+            Triple("High", 2, false)
+        )) { profileIdx = it }
+        root.addView(videoBox, lp(0))
+
+        // ---- csak a folyamatos TS-hez ----
+        tsBox = newBox()
+        addChoice(tsBox, "Adatfolyam típusa (ha a tévé nem indítja, próbáld sorban)", listOf(
+            Triple("1. Alap (video/mpeg)", 0, true),
+            Triple("2. Alternatív (mpeg-tts)", 1, false),
+            Triple("3. Alternatív (mp2t)", 2, false)
+        )) { mimeIdx = it }
+        addChoice(tsBox, "Fájlnév kiterjesztése", listOf(
+            Triple(".ts", 0, true),
+            Triple(".mpg", 1, false),
+            Triple(".m2ts", 2, false)
+        )) { extIdx = it }
+        root.addView(tsBox, lp(0))
+
+        // ---- böngészős képes mód ----
+        jpegBox = newBox()
+        addressText = label("", 24f, "#64B5F6", true)
+        addressText.setTextIsSelectable(true)
+        jpegBox.addView(addressText, lp(8))
+        backupText = label("", 14f, "#999999")
+        jpegBox.addView(backupText, lp(8))
+        addChoice(jpegBox, "Legjobb minőség", listOf(
+            Triple("Villám – durvább kép", 640, false),
+            Triple("Gyors (ajánlott)", 960, true),
+            Triple("Kiegyensúlyozott", 1280, false),
+            Triple("Éles", 1600, false),
+            Triple("Full HD – 1920", 1920, false)
+        )) { jpegSide = it }
+        addChoice(jpegBox, "Célzott képkockaszám (fps)", listOf(
+            Triple("5 fps", 5, false),
+            Triple("10 fps", 10, false),
+            Triple("15 fps", 15, true),
+            Triple("20 fps", 20, false),
+            Triple("30 fps", 30, false)
+        )) { jpegFps = it }
+        autoCheck = CheckBox(this)
+        autoCheck.text = "Automatikus sebesség: a minőséget a tévé tempójához igazítja, így nincs csúszás"
+        autoCheck.setTextColor(Color.WHITE)
+        autoCheck.isChecked = true
+        jpegBox.addView(autoCheck, lp(16))
+        root.addView(jpegBox, lp(0))
+
+        // ---- napló ----
+        logBox = newBox()
         logView = label("", 12f, "#888888")
         logView.typeface = Typeface.MONOSPACE
         logView.setTextIsSelectable(true)
-        dlnaBox.addView(logView, lp(20))
-        root.addView(dlnaBox, lp(0))
-
-        // böngészős rész
-        browserBox = LinearLayout(this)
-        browserBox.orientation = LinearLayout.VERTICAL
-        addressText = label("", 24f, "#64B5F6", true)
-        addressText.setTextIsSelectable(true)
-        browserBox.addView(addressText, lp(8))
-        backupText = label("", 14f, "#999999")
-        browserBox.addView(backupText, lp(8))
-        browserBox.addView(label("Minőség", 16f, "#FFFFFF"), lp(20))
-        browserQuality = RadioGroup(this)
-        addRadio(browserQuality, "Villám – leggyorsabb, durvább kép", 640, false)
-        addRadio(browserQuality, "Gyors (ajánlott)", 960, true)
-        addRadio(browserQuality, "Kiegyensúlyozott", 1280, false)
-        addRadio(browserQuality, "Éles", 1600, false)
-        addRadio(browserQuality, "Full HD – 1920", 1920, false)
-        browserQuality.setOnCheckedChangeListener { g, id ->
-            val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) browserSide = rb.tag as Int
-        }
-        browserBox.addView(browserQuality, lp(4))
-        browserBox.addView(label("Képkockaszám (fps)", 16f, "#FFFFFF"), lp(20))
-        browserFpsGroup = RadioGroup(this)
-        addRadio(browserFpsGroup, "5 fps", 5, false)
-        addRadio(browserFpsGroup, "10 fps", 10, false)
-        addRadio(browserFpsGroup, "15 fps", 15, true)
-        addRadio(browserFpsGroup, "20 fps", 20, false)
-        addRadio(browserFpsGroup, "30 fps", 30, false)
-        browserFpsGroup.setOnCheckedChangeListener { g, id ->
-            val rb = g.findViewById<RadioButton>(id)
-            if (rb != null) browserFps = rb.tag as Int
-        }
-        browserBox.addView(browserFpsGroup, lp(4))
-        browserBox.addView(
-            label("Ha a tévé nem bírja, a kép lassabban frissül, de nem csúszik: mindig a legfrissebb képkockát kapja.", 13f, "#999999"),
-            lp(8)
-        )
-        root.addView(browserBox, lp(0))
+        logBox.addView(logView, lp(20))
+        root.addView(logBox, lp(0))
 
         button = Button(this)
         button.textSize = 18f
@@ -278,8 +282,7 @@ class MainActivity : Activity() {
         val id = tvGroup.checkedRadioButtonId
         if (id == -1) return null
         val rb = tvGroup.findViewById<RadioButton>(id) ?: return null
-        val idx = rb.tag as Int
-        return renderers.getOrNull(idx)
+        return renderers.getOrNull(rb.tag as Int)
     }
 
     private fun scanTvs() {
@@ -299,9 +302,7 @@ class MainActivity : Activity() {
         renderers.clear()
         renderers.addAll(list)
         tvGroup.removeAllViews()
-        for ((i, r) in renderers.withIndex()) {
-            addRadio(tvGroup, r.name, i, i == 0)
-        }
+        for ((i, r) in renderers.withIndex()) addRadio(tvGroup, r.name, i, i == 0)
         tvStatusText.text = if (renderers.isEmpty()) {
             "Nem találtam tévét. Kapcsold be a tévét, ellenőrizd, hogy ugyanazon a wifin van-e, majd próbáld újra."
         } else {
@@ -310,35 +311,31 @@ class MainActivity : Activity() {
         scanButton.isEnabled = true
     }
 
+    private fun setEnabledAll(enabled: Boolean) {
+        for (g in allGroups) for (i in 0 until g.childCount) g.getChildAt(i).isEnabled = enabled
+        autoCheck.isEnabled = enabled
+    }
+
+    private fun vis(v: View, show: Boolean) {
+        v.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
     private fun updateUi() {
         val bRun = ScreenCastService.running
         val dRun = DlnaCastService.running
         val running = bRun || dRun
         button.text = if (running) "Leállítás" else "Indítás"
+        setEnabledAll(!running)
 
-        for (i in 0 until modeGroup.childCount) modeGroup.getChildAt(i).isEnabled = !running
-        for (i in 0 until dlnaQuality.childCount) dlnaQuality.getChildAt(i).isEnabled = !running
-        for (i in 0 until browserQuality.childCount) browserQuality.getChildAt(i).isEnabled = !running
-        for (i in 0 until tvGroup.childCount) tvGroup.getChildAt(i).isEnabled = !running
-        for (i in 0 until dlnaFpsGroup.childCount) dlnaFpsGroup.getChildAt(i).isEnabled = !running
-        for (i in 0 until browserFpsGroup.childCount) browserFpsGroup.getChildAt(i).isEnabled = !running
-        for (i in 0 until mimeGroup.childCount) mimeGroup.getChildAt(i).isEnabled = !running
-        for (i in 0 until audioGroup.childCount) audioGroup.getChildAt(i).isEnabled = !running
-        for (i in 0 until profileGroup.childCount) profileGroup.getChildAt(i).isEnabled = !running
-        for (i in 0 until extGroup.childCount) extGroup.getChildAt(i).isEnabled = !running
+        val needTv = mode == M_TS || mode == M_DLNA_HLS
+        vis(tvBox, needTv)
+        vis(videoBox, mode != M_JPEG)
+        vis(tsBox, mode == M_TS)
+        vis(jpegBox, mode == M_JPEG)
+        vis(logBox, mode != M_JPEG)
         logView.text = DlnaCastService.logText
 
-        dlnaBox.visibility = if (dlnaMode) View.VISIBLE else View.GONE
-        browserBox.visibility = if (dlnaMode) View.GONE else View.VISIBLE
-
-        if (dlnaMode) {
-            val st = DlnaCastService.status
-            statusText.text = when {
-                st.isNotEmpty() -> st
-                selectedRenderer() != null -> "Kész az indításra."
-                else -> "Először keresd meg a tévét."
-            }
-        } else {
+        if (mode == M_JPEG) {
             val ip = localIpAddress()
             if (ip == null) {
                 statusText.text = "Nincs wifi kapcsolat. Csatlakozz ugyanahhoz a wifi-hálózathoz, mint a tévé."
@@ -351,7 +348,15 @@ class MainActivity : Activity() {
                     "Nincs elindítva. Indítás után a tévé böngészőjében ezt a címet kell megnyitni:"
                 }
                 addressText.text = "http://$ip:${ScreenCastService.PORT}"
-                backupText.text = "Ha a tévén nem jelenik meg a kép, próbáld ezt: http://$ip:${ScreenCastService.PORT}/p"
+                backupText.text = "Régi módszer (folyamatos kép), ha az előző nem megy: http://$ip:${ScreenCastService.PORT}/m"
+            }
+        } else {
+            val st = DlnaCastService.status
+            statusText.text = when {
+                st.isNotEmpty() -> st
+                mode == M_BROWSER_HLS -> "Indítás után a tévé böngészőjében nyisd meg a megjelenő címet."
+                selectedRenderer() != null -> "Kész az indításra."
+                else -> "Először keresd meg a tévét."
             }
         }
     }
@@ -367,7 +372,7 @@ class MainActivity : Activity() {
             }
             return
         }
-        if (dlnaMode && selectedRenderer() == null) {
+        if ((mode == M_TS || mode == M_DLNA_HLS) && selectedRenderer() == null) {
             Toast.makeText(this, "Előbb keresd meg és válaszd ki a tévét.", Toast.LENGTH_LONG).show()
             return
         }
@@ -385,38 +390,42 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_CAPTURE) return
-        if (resultCode == RESULT_OK && data != null) {
-            val i: Intent
-            if (dlnaMode) {
-                val r = selectedRenderer()
-                if (r == null) {
-                    Toast.makeText(this, "Nincs kiválasztott tévé.", Toast.LENGTH_SHORT).show()
-                    return
-                }
-                i = Intent(this, DlnaCastService::class.java)
-                    .setAction(DlnaCastService.ACTION_START)
-                    .putExtra(DlnaCastService.EXTRA_CODE, resultCode)
-                    .putExtra(DlnaCastService.EXTRA_DATA, data)
-                    .putExtra(DlnaCastService.EXTRA_RES, dlnaRes)
-                    .putExtra(DlnaCastService.EXTRA_CTRL, r.controlUrl)
-                    .putExtra(DlnaCastService.EXTRA_TYPE, r.serviceType)
-                    .putExtra(DlnaCastService.EXTRA_NAME, r.name)
-                    .putExtra(DlnaCastService.EXTRA_MIME, mimeIdx)
-                    .putExtra(DlnaCastService.EXTRA_FPS, dlnaFps)
-                    .putExtra(DlnaCastService.EXTRA_AUDIO, audioMode)
-                    .putExtra(DlnaCastService.EXTRA_PROFILE, profileIdx)
-                    .putExtra(DlnaCastService.EXTRA_EXT, extIdx)
-            } else {
-                i = Intent(this, ScreenCastService::class.java)
-                    .setAction(ScreenCastService.ACTION_START)
-                    .putExtra(ScreenCastService.EXTRA_CODE, resultCode)
-                    .putExtra(ScreenCastService.EXTRA_DATA, data)
-                    .putExtra(ScreenCastService.EXTRA_SIDE, browserSide)
-                    .putExtra(ScreenCastService.EXTRA_FPS, browserFps)
-            }
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
-        } else {
+        if (resultCode != RESULT_OK || data == null) {
             Toast.makeText(this, "A képernyőfelvétel nincs engedélyezve.", Toast.LENGTH_SHORT).show()
+            return
         }
+        val i: Intent
+        if (mode == M_JPEG) {
+            i = Intent(this, ScreenCastService::class.java)
+                .setAction(ScreenCastService.ACTION_START)
+                .putExtra(ScreenCastService.EXTRA_CODE, resultCode)
+                .putExtra(ScreenCastService.EXTRA_DATA, data)
+                .putExtra(ScreenCastService.EXTRA_SIDE, jpegSide)
+                .putExtra(ScreenCastService.EXTRA_FPS, jpegFps)
+                .putExtra(ScreenCastService.EXTRA_AUTO, autoCheck.isChecked)
+        } else {
+            val r = if (mode == M_BROWSER_HLS) null else selectedRenderer()
+            if (mode != M_BROWSER_HLS && r == null) {
+                Toast.makeText(this, "Nincs kiválasztott tévé.", Toast.LENGTH_SHORT).show()
+                return
+            }
+            i = Intent(this, DlnaCastService::class.java)
+                .setAction(DlnaCastService.ACTION_START)
+                .putExtra(DlnaCastService.EXTRA_CODE, resultCode)
+                .putExtra(DlnaCastService.EXTRA_DATA, data)
+                .putExtra(DlnaCastService.EXTRA_RES, videoRes)
+                .putExtra(DlnaCastService.EXTRA_FPS, videoFps)
+                .putExtra(DlnaCastService.EXTRA_AUDIO, audioMode)
+                .putExtra(DlnaCastService.EXTRA_PROFILE, profileIdx)
+                .putExtra(DlnaCastService.EXTRA_EXT, extIdx)
+                .putExtra(DlnaCastService.EXTRA_MIME, mimeIdx)
+                .putExtra(DlnaCastService.EXTRA_PLAY, if (mode == M_TS) 0 else if (mode == M_DLNA_HLS) 1 else 2)
+                .putExtra(DlnaCastService.EXTRA_NAME, r?.name ?: "böngésző")
+            if (r != null) {
+                i.putExtra(DlnaCastService.EXTRA_CTRL, r.controlUrl)
+                    .putExtra(DlnaCastService.EXTRA_TYPE, r.serviceType)
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
     }
 }

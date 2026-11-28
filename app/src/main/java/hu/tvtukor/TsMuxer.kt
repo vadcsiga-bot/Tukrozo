@@ -11,6 +11,7 @@ class TsMuxer(
     private val hasAudio: Boolean,
     private val baseUs: Long,
     private val audioRate: Int = 48000,
+    private val latm: Boolean = false,
     private val clockUs: () -> Long = { System.nanoTime() / 1000 },
     private val sink: (ByteArray, Boolean) -> Unit
 ) {
@@ -106,7 +107,7 @@ class TsMuxer(
         b.write(0xF0); b.write(0x00)
         b.write(0x1B); b.write(0xE0 or (VIDEO_PID shr 8)); b.write(VIDEO_PID and 0xFF); b.write(0xF0); b.write(0x00)
         if (hasAudio) {
-            b.write(0x0F); b.write(0xE0 or (AUDIO_PID shr 8)); b.write(AUDIO_PID and 0xFF); b.write(0xF0); b.write(0x00)
+            b.write(if (latm) 0x11 else 0x0F); b.write(0xE0 or (AUDIO_PID shr 8)); b.write(AUDIO_PID and 0xFF); b.write(0xF0); b.write(0x00)
         }
         return withCrc(b.toByteArray())
     }
@@ -230,20 +231,82 @@ class TsMuxer(
         sink(out.toByteArray(), key)
     }
 
+    private class BitWriter {
+        private val out = ByteArrayOutputStream()
+        private var cur = 0
+        private var n = 0
+        fun put(value: Int, bits: Int) {
+            for (i in bits - 1 downTo 0) {
+                cur = (cur shl 1) or ((value shr i) and 1)
+                n++
+                if (n == 8) {
+                    out.write(cur)
+                    cur = 0
+                    n = 0
+                }
+            }
+        }
+        fun align() {
+            while (n != 0) put(0, 1)
+        }
+        fun toByteArray(): ByteArray = out.toByteArray()
+    }
+
+    private fun freqIndex(): Int = if (audioRate == 44100) 4 else 3
+
+    /** AAC keret LOAS/LATM csomagolásban (DVB-s tévék ezt ismerik). */
+    private fun latmFrame(aac: ByteArray): ByteArray {
+        val bw = BitWriter()
+        bw.put(0, 1)   // useSameStreamMux = 0 -> StreamMuxConfig következik
+        bw.put(0, 1)   // audioMuxVersion
+        bw.put(1, 1)   // allStreamsSameTimeFraming
+        bw.put(0, 6)   // numSubFrames
+        bw.put(0, 4)   // numProgram
+        bw.put(0, 3)   // numLayer
+        bw.put(2, 5)   // audioObjectType: AAC-LC
+        bw.put(freqIndex(), 4)
+        bw.put(2, 4)   // 2 csatorna
+        bw.put(0, 3)   // GASpecificConfig
+        bw.put(0, 3)   // frameLengthType
+        bw.put(0xFF, 8) // latmBufferFullness
+        bw.put(0, 1)   // otherDataPresent
+        bw.put(0, 1)   // crcCheckPresent
+        var len = aac.size
+        while (len >= 255) {
+            bw.put(255, 8)
+            len -= 255
+        }
+        bw.put(len, 8)
+        for (b in aac) bw.put(b.toInt() and 0xFF, 8)
+        bw.align()
+        val payload = bw.toByteArray()
+        val out = ByteArray(3 + payload.size)
+        out[0] = 0x56
+        out[1] = (0xE0 or ((payload.size shr 8) and 0x1F)).toByte()
+        out[2] = (payload.size and 0xFF).toByte()
+        System.arraycopy(payload, 0, out, 3, payload.size)
+        return out
+    }
+
     @Synchronized
     fun writeAudio(aac: ByteArray, ptsUs: Long) {
-        val frameLen = aac.size + 7
-        val adts = ByteArray(frameLen)
-        adts[0] = 0xFF.toByte()
-        adts[1] = 0xF1.toByte()
-        adts[2] = (0x40 or ((if (audioRate == 44100) 4 else 3) shl 2)).toByte() // AAC-LC, 48000 vagy 44100 Hz
-        adts[3] = (0x80 or ((frameLen shr 11) and 0x03)).toByte() // 2 csatorna
-        adts[4] = ((frameLen shr 3) and 0xFF).toByte()
-        adts[5] = (((frameLen and 7) shl 5) or 0x1F).toByte()
-        adts[6] = 0xFC.toByte()
-        System.arraycopy(aac, 0, adts, 7, aac.size)
+        val frame: ByteArray
+        if (latm) {
+            frame = latmFrame(aac)
+        } else {
+            val frameLen = aac.size + 7
+            frame = ByteArray(frameLen)
+            frame[0] = 0xFF.toByte()
+            frame[1] = 0xF1.toByte()
+            frame[2] = (0x40 or (freqIndex() shl 2)).toByte()
+            frame[3] = (0x80 or ((frameLen shr 11) and 0x03)).toByte()
+            frame[4] = ((frameLen shr 3) and 0xFF).toByte()
+            frame[5] = (((frameLen and 7) shl 5) or 0x1F).toByte()
+            frame[6] = 0xFC.toByte()
+            System.arraycopy(aac, 0, frame, 7, aac.size)
+        }
         val pts = (toTicks(ptsUs) + DELAY_90K) and 0x1FFFFFFFFL
-        val pes = pesPacket(0xC0, pts, adts, true)
+        val pes = pesPacket(0xC0, pts, frame, true)
         val out = ByteArrayOutputStream(pes.size + 512)
         out.write(pcrOnlyPacket(nextPcr()))
         packetize(out, AUDIO_PID, pes, null, false)

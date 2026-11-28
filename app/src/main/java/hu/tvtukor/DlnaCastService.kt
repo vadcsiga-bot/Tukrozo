@@ -52,6 +52,7 @@ class DlnaCastService : Service() {
         const val EXTRA_AUDIO = "audio"
         const val EXTRA_PROFILE = "profile"
         const val EXTRA_EXT = "ext"
+        const val EXTRA_PLAY = "play"
         const val TS_PORT = 8081
         private const val CHANNEL_ID = "cast"
         private const val NOTIF_ID = 2
@@ -100,6 +101,7 @@ class DlnaCastService : Service() {
     private var glStreamer: GlStreamer? = null
     @Volatile private var clientSeen = false
     private var audioRate = 48000
+    private val hls = HlsSegmenter()
 
     @Volatile private var stopping = false
     private var started = false
@@ -124,15 +126,18 @@ class DlnaCastService : Service() {
                 val audioMode = intent.getIntExtra(EXTRA_AUDIO, 0)
                 val profileIdx = intent.getIntExtra(EXTRA_PROFILE, 0)
                 val extIdx = intent.getIntExtra(EXTRA_EXT, 0)
+                val playMode = intent.getIntExtra(EXTRA_PLAY, 0) // 0: TS, 1: DLNA HLS, 2: böngésző HLS
                 val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
                     intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
                 } else {
                     intent.getParcelableExtra<Intent>(EXTRA_DATA)
                 }
-                if (data == null || code != Activity.RESULT_OK || ctrl == null || type == null) {
+                val needTv = playMode != 2
+                if (data == null || code != Activity.RESULT_OK || (needTv && (ctrl.isNullOrEmpty() || type.isNullOrEmpty()))) {
                     stopCasting()
                 } else {
-                    startCasting(code, data, res, fps, audioMode, profileIdx, extIdx, Renderer(name, ctrl, type), mimeIdx)
+                    val rend = if (needTv) Renderer(name, ctrl ?: "", type ?: "") else null
+                    startCasting(code, data, res, fps, audioMode, profileIdx, extIdx, playMode, rend, mimeIdx)
                 }
             }
         }
@@ -141,8 +146,8 @@ class DlnaCastService : Service() {
 
     private fun startCasting(
         code: Int, data: Intent, res: Int, fpsIn: Int,
-        audioMode: Int, profileIdx: Int, extIdx: Int,
-        r: Renderer, mimeIdx: Int
+        audioMode: Int, profileIdx: Int, extIdx: Int, playMode: Int,
+        r: Renderer?, mimeIdx: Int
     ) {
         started = true
         renderer = r
@@ -175,16 +180,20 @@ class DlnaCastService : Service() {
             val bitrate = size.third
 
             audioRate = if (audioMode == 2) 44100 else 48000
+            val latm = audioMode == 3
             val hasAudio = if (audioMode == 0) false else setupAudio(proj)
             addLog(
                 when {
                     audioMode == 0 -> "Hang: kikapcsolva"
-                    hasAudio -> "Hang: be (AAC, ${audioRate / 1000.0} kHz)"
+                    hasAudio -> "Hang: be (AAC${if (latm) "-LATM" else ""}, ${audioRate / 1000.0} kHz)"
                     else -> "Hang: nem indítható (Android 10+ és hangengedély kell)"
                 }
             )
             val baseUs = System.nanoTime() / 1000
-            val mux = TsMuxer(hasAudio, baseUs, audioRate) { chunk, key -> broadcaster.push(chunk, key) }
+            val mux = TsMuxer(hasAudio, baseUs, audioRate, latm) { chunk, key ->
+                broadcaster.push(chunk, key)
+                hls.push(chunk, key)
+            }
             muxer = mux
             broadcaster.onNeedKey = { requestKeyFrame() }
             broadcaster.onClientConnected = {
@@ -210,7 +219,7 @@ class DlnaCastService : Service() {
             )
 
             val idx = if (mimeIdx in MIMES.indices) mimeIdx else 0
-            val srv = TsServer(TS_PORT, broadcaster, MIMES[idx]) { m -> addLog(m) }
+            val srv = TsServer(TS_PORT, broadcaster, MIMES[idx], hls) { m -> addLog(m) }
             srv.start()
             server = srv
             running = true
@@ -218,7 +227,11 @@ class DlnaCastService : Service() {
             Thread { videoLoop(baseUs) }.start()
             if (hasAudio) Thread { audioLoop() }.start()
             val extI = if (extIdx in EXTS.indices) extIdx else 0
-            Thread { connectTv(r, idx, extI) }.start()
+            if (r != null) {
+                Thread { connectTv(r, idx, extI, playMode == 1) }.start()
+            } else {
+                Thread { announceBrowser() }.start()
+            }
         } catch (e: Exception) {
             fail("Hiba: ${e.message ?: "az indítás nem sikerült"}")
         }
@@ -417,7 +430,7 @@ class DlnaCastService : Service() {
         }
     }
 
-    private fun connectTv(r: Renderer, mimeIdx: Int, extIdx: Int) {
+    private fun connectTv(r: Renderer, mimeIdx: Int, extIdx: Int, asHls: Boolean) {
         try {
             Thread.sleep(400)
             if (stopping) return
@@ -427,12 +440,12 @@ class DlnaCastService : Service() {
                 return
             }
             status = "Csatlakozás a tévéhez..."
-            val url = "http://$ip:$TS_PORT/live.${EXTS[extIdx]}"
+            val url = if (asHls) "http://$ip:$TS_PORT/hls/index.m3u8" else "http://$ip:$TS_PORT/live.${EXTS[extIdx]}"
             addLog("Tévé: ${r.name}")
-            addLog("Stream címe: $url (${MIMES[mimeIdx]})")
+            addLog("Stream címe: $url (${if (asHls) "HLS" else MIMES[mimeIdx]})")
             Upnp.stop(r) // ha valami már megy a tévén; a hibát nem vesszük figyelembe
 
-            val e1 = Upnp.setUri(r, url, MIMES[mimeIdx])
+            val e1 = Upnp.setUri(r, url, MIMES[mimeIdx], asHls)
             addLog("SetAVTransportURI: ${e1 ?: "OK"}")
             if (e1 != null && !Upnp.isTimeout(e1)) {
                 fail("Hiba: a tévé nem fogadta el a címet ($e1). Próbáld másik típussal.")
@@ -460,6 +473,16 @@ class DlnaCastService : Service() {
         } catch (e: Exception) {
             fail("Hiba: ${e.message ?: "a tévé vezérlése nem sikerült"}")
         }
+    }
+
+    private fun announceBrowser() {
+        val ip = localIpAddress()
+        if (ip == null) {
+            fail("Hiba: nincs wifi kapcsolat.")
+            return
+        }
+        status = "Fut. A tévé böngészőjében nyisd meg: http://$ip:$TS_PORT/h"
+        addLog("Böngészős HLS cím: http://$ip:$TS_PORT/h")
     }
 
     private fun fail(msg: String) {

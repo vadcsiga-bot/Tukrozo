@@ -43,11 +43,16 @@ window.onresize=fit;setInterval(fit,1000);
 </script></body></html>"""
 
 /** Egyszerű HTTP-szerver: / (MJPEG oldal), /p (képkocka-lekérdezős oldal), /stream, /snapshot.jpg */
-class MjpegServer(private val port: Int, private val frames: FrameBuffer) {
+class MjpegServer(
+    private val port: Int,
+    private val frames: FrameBuffer,
+    private val onCycle: ((busyMs: Long, sendMs: Long, waitedMs: Long) -> Unit)? = null
+) {
 
     private val pool = Executors.newCachedThreadPool()
     private val clients = HashSet<Socket>()
     private val lastSeqByIp = ConcurrentHashMap<String, Long>()
+    private val lastDoneNs = ConcurrentHashMap<String, Long>()
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
 
@@ -99,18 +104,26 @@ class MjpegServer(private val port: Int, private val frames: FrameBuffer) {
             val path = (requestLine.split(" ").getOrNull(1) ?: "/").substringBefore('?')
             val out = BufferedOutputStream(s.getOutputStream(), 64 * 1024)
             when (path) {
-                "/" -> sendBytes(out, "200 OK", "text/html; charset=utf-8", STREAM_PAGE.toByteArray(Charsets.UTF_8))
-                "/p" -> sendBytes(out, "200 OK", "text/html; charset=utf-8", POLL_PAGE.toByteArray(Charsets.UTF_8))
+                "/", "/p" -> sendBytes(out, "200 OK", "text/html; charset=utf-8", POLL_PAGE.toByteArray(Charsets.UTF_8))
+                "/m" -> sendBytes(out, "200 OK", "text/html; charset=utf-8", STREAM_PAGE.toByteArray(Charsets.UTF_8))
                 "/stream" -> sendStream(out)
                 "/snapshot.jpg" -> {
+                    val reqNs = System.nanoTime()
                     val ip = s.inetAddress?.hostAddress ?: "x"
+                    val prevDone = lastDoneNs[ip]
                     val last = lastSeqByIp[ip] ?: 0L
                     val (d, sq) = frames.await(last, 1000)
+                    val gotNs = System.nanoTime()
                     if (d == null) {
                         sendBytes(out, "503 Service Unavailable", "text/plain", "Nincs kep".toByteArray())
                     } else {
                         lastSeqByIp[ip] = sq
                         sendBytes(out, "200 OK", "image/jpeg", d)
+                        val doneNs = System.nanoTime()
+                        lastDoneNs[ip] = doneNs
+                        if (prevDone != null) {
+                            onCycle?.invoke((reqNs - prevDone) / 1_000_000, (doneNs - gotNs) / 1_000_000, (gotNs - reqNs) / 1_000_000)
+                        }
                     }
                 }
                 else -> sendBytes(out, "404 Not Found", "text/plain", "404".toByteArray())
